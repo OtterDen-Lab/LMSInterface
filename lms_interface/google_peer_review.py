@@ -93,13 +93,13 @@ def create_forms(
                         "type": "RADIO",
                         "options": [
                             {"value": str(labels.get(str(i), labels.get(i)))}
-                            for i in range(1, 5)
+                            for i in range(4, 0, -1)
                         ],
                     },
                 }
                 requests.append({"createItem": {"item": {"title": str(question["prompt"]), "questionItem": {"question": q}}, "location": {"index": index}}})
                 index += 1
-        rubric_ids.append("instructor_notes")
+        rubric_ids.insert(0, "instructor_notes")
         requests.append(
             {
                 "createItem": {
@@ -113,7 +113,7 @@ def create_forms(
                             }
                         },
                     },
-                    "location": {"index": index},
+                    "location": {"index": 0},
                 }
             }
         )

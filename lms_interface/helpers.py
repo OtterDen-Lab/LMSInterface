@@ -203,6 +203,124 @@ def download_assignment_submissions(
     return stats
 
 
+
+def download_all_feedback(
+    canvas_course: CanvasCourse,
+    assignment_id: int,
+    output_dir: Path,
+    *,
+    overwrite: bool = False,
+    limit: int | None = None,
+) -> Path:
+    """Export all submission comments and their attachments to feedback.csv.
+
+    Paths are relative to output_dir. Each attachment gets a row; text-only
+    comments also get a row. Canvas user IDs are stable student identifiers.
+    """
+    assignment = canvas_course.get_assignment(assignment_id)
+    if assignment is None:
+        raise ValueError(f"Assignment {assignment_id} was not found.")
+    output_dir.mkdir(parents=True, exist_ok=True)
+    manifest = output_dir / "feedback.csv"
+    fields = [
+        "student_id", "comment_id", "author_id", "created_at", "comment",
+        "attachment_id", "filename", "path", "status",
+    ]
+    submissions = assignment.assignment.get_submissions(include=["submission_comments"])
+    with manifest.open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(handle, fieldnames=fields)
+        writer.writeheader()
+        for index, submission in enumerate(submissions):
+            if limit is not None and index >= limit:
+                break
+            student_id = submission.user_id
+            for comment_index, comment in enumerate(
+                getattr(submission, "submission_comments", []) or []
+            ):
+                row = {
+                    "student_id": student_id,
+                    "comment_id": comment.get("id", ""),
+                    "author_id": comment.get("author_id", ""),
+                    "created_at": comment.get("created_at", ""),
+                    "comment": comment.get("comment", ""),
+                }
+                attachments = comment.get("attachments") or []
+                if not attachments:
+                    writer.writerow({**row, "status": "text_only"})
+                for file_index, attachment in enumerate(attachments):
+                    filename = _safe_attachment_filename(
+                        attachment.get("filename") or attachment.get("display_name")
+                    )
+                    relative = Path(_safe_attachment_filename(student_id)) / (
+                        f"comment-{comment_index}-file-{file_index}-{filename}"
+                    )
+                    destination = output_dir / relative
+                    status = "skipped_existing"
+                    path = str(relative)
+                    if overwrite or not destination.exists():
+                        temporary = destination.with_name(destination.name + ".part")
+                        try:
+                            # Comment URLs can be browser preview/lock pages.
+                            # Resolve a fresh download URL through the authenticated API.
+                            file_id = attachment.get("id")
+                            if file_id is not None:
+                                file = canvas_course.canvas_interface.canvas.get_file(
+                                    file_id
+                                )
+                                url = file.url
+                            else:
+                                url = attachment.get("url")
+                            if not url:
+                                raise ValueError("Attachment has no download URL")
+                            destination.parent.mkdir(parents=True, exist_ok=True)
+                            headers = {}
+                            interface = canvas_course.canvas_interface
+                            if urlparse(url).netloc == urlparse(interface.canvas_url).netloc:
+                                headers["Authorization"] = f"Bearer {interface.canvas_key}"
+                            with requests.get(
+                                url, headers=headers, stream=True, timeout=60
+                            ) as response:
+                                response.raise_for_status()
+                                with temporary.open("wb") as output:
+                                    first_chunk = True
+                                    for chunk in response.iter_content(64 * 1024):
+                                        if chunk:
+                                            if first_chunk and not filename.lower().endswith(
+                                                (".html", ".htm")
+                                            ):
+                                                prefix = chunk.lstrip().lower()
+                                                content_type = response.headers.get(
+                                                    "Content-Type", ""
+                                                ).lower()
+                                                if "text/html" in content_type or prefix.startswith(
+                                                    (b"<!doctype html", b"<html")
+                                                ):
+                                                    raise ValueError(
+                                                        "Canvas returned an HTML page instead of the attachment"
+                                                    )
+                                            first_chunk = False
+                                            output.write(chunk)
+                            temporary.replace(destination)
+                            status = "downloaded"
+                        except (
+                            requests.RequestException,
+                            canvasapi.exceptions.CanvasException,
+                            OSError,
+                            ValueError,
+                        ) as exc:
+                            temporary.unlink(missing_ok=True)
+                            status, path = "failed", ""
+                            log.error(
+                                "Feedback download failed: student=%s file=%s (%s)",
+                                student_id, filename, type(exc).__name__,
+                            )
+                    writer.writerow({
+                        **row, "attachment_id": attachment.get("id", ""),
+                        "filename": filename, "path": path, "status": status,
+                    })
+    return manifest
+
+
 def get_closed_assignments(
     interface: CanvasCourse,
 ) -> List[canvasapi.assignment.Assignment]:
@@ -785,6 +903,7 @@ def main():
         "peer-review-push": ("peer_review_push", False),
         "get-quiz-results": ("get_quiz_results", False),
         "download-submissions": ("download_assignment_submissions", True),
+        "download-all-feedback": ("download_all_feedback", True),
     }
 
     parser = argparse.ArgumentParser(
@@ -965,13 +1084,14 @@ def main():
     if args.limit is not None and args.helper not in {
         "cleanup-missing",
         "download-submissions",
+        "download-all-feedback",
     }:
         parser.error("--limit is only supported by cleanup-missing and download-submissions")
-    if helper_func_name == "download_assignment_submissions" and args.download_dir is None:
+    if helper_func_name in {"download_assignment_submissions", "download_all_feedback"} and args.download_dir is None:
         parser.error("--download-dir is required for 'download-submissions'")
-    if args.download_dir is not None and helper_func_name != "download_assignment_submissions":
+    if args.download_dir is not None and helper_func_name not in {"download_assignment_submissions", "download_all_feedback"}:
         parser.error("--download-dir is only supported by download-submissions")
-    if args.overwrite and helper_func_name != "download_assignment_submissions":
+    if args.overwrite and helper_func_name not in {"download_assignment_submissions", "download_all_feedback"}:
         parser.error("--overwrite is only supported by download-submissions")
     workspace_summary = (
         helper_func_name in {"peer_review_summary", "peer_review_workspace", "peer_review_setup"}
@@ -1214,6 +1334,13 @@ def main():
             log.info("Exported %d student-analysis response rows to %s", count, args.output)
         else:
             log.info("Printed %d student-analysis response rows", count)
+
+    elif helper_func_name == "download_all_feedback":
+        manifest = download_all_feedback(
+            canvas_course, args.assignment_id, args.download_dir,
+            overwrite=args.overwrite, limit=args.limit,
+        )
+        log.info("Feedback manifest: %s", manifest)
 
     elif helper_func_name == "download_assignment_submissions":
         stats = download_assignment_submissions(
