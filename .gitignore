@@ -29,5 +29,5 @@ build/
 pa3-temp/
 pa1-temp/
 temp-*/
-
+*-temp/
 
