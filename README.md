@@ -310,3 +310,87 @@ matching group and assignment so the next run can use an unambiguous assignment
 ID or `--assignment-group-id`. Supply the same peer-review YAML with
 `--yaml-path` to give the result columns their stable rubric question IDs instead
 of Canvas's localized question labels.
+
+## Peer evaluation grades from Google Sheets
+
+`peer-eval` imports team evaluations, matches names to the Canvas roster, and
+previews grades for an existing assignment. The default source is the configured
+General Peer Review response spreadsheet, worksheet `1463460555`. It reads the
+last **three weeks** and requires the form's class label:
+
+```bash
+lms-interface-helper peer-eval --course-id 123 --assignment-id 456 \
+  --class-name 'CST334 (online)' --work-dir ./peer-eval-pa3 \
+  --google-client-secret /path/to/google-oauth-client.json
+```
+
+Use a Google OAuth desktop client with the Sheets API enabled. First use prints
+an authorization URL; authorize with an account that can read the spreadsheet.
+The helper requests read-only Sheets access and saves a separate token at
+`~/.tokens/lms-peer-eval-sheets.json`. Override with `--google-token-path`.
+See the [Sheets API authorization scopes](https://developers.google.com/workspace/sheets/api/reference/rest/v4/spreadsheets/get#authorization-scopes).
+
+Options:
+
+- `--sheet-url URL`: select another spreadsheet and worksheet (include `gid`).
+- `--input-csv responses.csv`: read a downloaded CSV instead of Google Sheets.
+- `--weeks-back 2`: change the rolling window (default 3).
+- `--start-date YYYY-MM-DD --end-date YYYY-MM-DD`: optional inclusive date range,
+  instead of `--weeks-back`.
+- `--timezone America/Los_Angeles`: override the spreadsheet timezone. CSV imports
+  default to America/Los_Angeles.
+- `--project-name PA3`: select a project when the window includes multiple projects.
+- `--names-file names.yaml`: import approved aliases or reviewed suggestions.
+- `--prod`: use production Canvas credentials; include this on both commands.
+
+The preview writes `scores.csv`, `plan.json`, the response snapshot, and
+`name-suggestions.yaml` inside the workspace. These contain student information;
+workspaces include a `.gitignore` excluding their contents. No Canvas changes
+occur during preview creation, including when `--dry-run` is supplied.
+
+Unique roster names match automatically, ignoring case and whitespace. For other
+names, edit each suggestion's `selected_id` to the correct candidate's Canvas ID
+and rerun the preview with `--names-file ./peer-eval-pa3/name-suggestions.yaml`.
+Unedited suggestions never approve a fuzzy match. To preserve mappings across
+runs, keep a separate alias file. Both the original `Canonical Name: [aliases]`
+format and this stable-ID format work:
+
+```yaml
+students:
+  "1001":
+    name: Example Student
+    aliases: [Example S.]
+```
+
+The latest complete response per resolved student/project replaces earlier
+responses. All independent reviewers' ratings count. Grades use the original
+formula: averages at or above 3 earn full points, at or below 1 earn zero, and
+other averages earn `average / 3 * assignment maximum`. Missing an evaluation
+halves the earned score and adds the email-ASAP comment. Students with no peer
+reviews are flagged and receive no grade update. Self ratings and individual
+reviewer comments are not published. Ratings must be finite numbers from 1 to 5.
+The current named form layouts and repeated teammate columns are supported;
+the old positional `--old-online` CSV layout is not supported.
+
+After reviewing the preview, publish that saved plan:
+
+```bash
+lms-interface-helper peer-eval --course-id 123 --assignment-id 456 \
+  --work-dir ./peer-eval-pa3 --push
+```
+
+The helper rechecks the roster, assignment points, and existing grades, displays
+changes, and requires typing `PUSH`. This explicitly replaces grades, including
+lowering a previous grade. Missing-evaluation comments are native Canvas text
+comments; existing comments remain. The implementation uses the
+[Canvas submission update API](https://developerdocs.instructure.com/services/canvas/resources/submissions).
+
+Unresolved names, invalid data, empty selections, and mixed projects block
+publishing. The push command uses the saved snapshot rather than downloading
+fresh responses. After publishing begins, use a new workspace for a fresh preview.
+Retry `--push` in the same workspace to skip successfully completed students. If
+an API write fails with an uncertain outcome, publishing stops: inspect Canvas
+before retrying. In `publish-state.json`, mark that student's entry `done` if the
+intended grade and comment were applied, or remove the entry only after verifying
+that neither was applied. A changed existing grade requires a fresh preview.
+Run only one command at a time against a workspace.

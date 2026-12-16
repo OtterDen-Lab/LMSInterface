@@ -4,6 +4,7 @@ import argparse
 import csv
 import io
 import logging
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, List
@@ -12,14 +13,14 @@ from urllib.parse import urlparse
 import canvasapi
 import requests
 
-from lms_interface.cleanup_missing_ui import (
-    AssignmentCleanupSummary,
-    CleanupMissingReporter,
-)
 from lms_interface.canvas_interface import (
     CanvasAssignment,
     CanvasCourse,
     CanvasInterface,
+)
+from lms_interface.cleanup_missing_ui import (
+    AssignmentCleanupSummary,
+    CleanupMissingReporter,
 )
 from lms_interface.quiz_reports import (
     convert_likert_values,
@@ -884,8 +885,14 @@ def mark_future_assignments_as_ungraded(canvas_course: CanvasCourse):
 
 def main():
 
+    if len(sys.argv) > 1 and sys.argv[1] == "peer-eval":
+        from lms_interface.peer_evaluation import main as peer_eval_main
+
+        return peer_eval_main(sys.argv[2:])
+
     # Mapping of short CLI names to helper functions
     HELPERS = {
+        "peer-eval": ("peer_eval", True),
         "clean-folders": ("delete_empty_folders", False),
         "closed": ("get_closed_assignments", False),
         "unsubmitted": ("get_unsubmitted_submissions", True),
@@ -1304,7 +1311,10 @@ def main():
         log.info("Imported %d Forms and finalized peer-review workspace", imported)
 
     elif helper_func_name == "peer_review_push":
-        from lms_interface.peer_review import PeerReviewSummaryError, push_peer_review_workspace
+        from lms_interface.peer_review import (
+            PeerReviewSummaryError,
+            push_peer_review_workspace,
+        )
 
         try:
             result = push_peer_review_workspace(
