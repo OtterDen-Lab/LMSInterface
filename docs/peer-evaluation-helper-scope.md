@@ -84,10 +84,13 @@ students:
     aliases: [Example S.]
 ```
 
-Write unresolved names, candidate IDs/names, similarity scores, and source row
-references to a separate `name-suggestions.yaml`. Leave the selected ID empty;
-the instructor fills it in and supplies the reviewed file as `--names-file` on
-the next run. Never treat an unedited fuzzy suggestion as approval. Block push
+Write an editable `names.yaml` keyed by canonical roster names. Each value is a
+dictionary of observed spellings and occurrence counts. Put unresolved spellings
+under `UNKNOWN` at the bottom. The instructor moves those entries under the
+correct student and supplies this file as `--names-file` on the next run. Preserve
+approved aliases even if absent from the current responses. Append Canvas IDs to
+keys for duplicate roster names. Keep candidate details in the structured plan
+for diagnostics. Never treat an unedited fuzzy suggestion as approval. Block push
 while relevant identities remain unresolved, since even an unresolved respondent
 can otherwise cause an incorrect missing-submission penalty.
 

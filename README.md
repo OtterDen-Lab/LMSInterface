@@ -328,6 +328,10 @@ Use a Google OAuth desktop client with the Sheets API enabled. First use prints
 an authorization URL; authorize with an account that can read the spreadsheet.
 The helper requests read-only Sheets access and saves a separate token at
 `~/.tokens/lms-peer-eval-sheets.json`. Override with `--google-token-path`.
+The workspace remembers the client JSON and token paths after a preview is saved;
+subsequent runs with the same `--work-dir` can omit both flags. Explicit flags
+override saved paths. For a workspace created before this feature, pass both
+paths once more to save them. Only file paths are stored, not credential contents.
 See the [Sheets API authorization scopes](https://developers.google.com/workspace/sheets/api/reference/rest/v4/spreadsheets/get#authorization-scopes).
 
 Options:
@@ -344,23 +348,61 @@ Options:
 - `--prod`: use production Canvas credentials; include this on both commands.
 
 The preview writes `scores.csv`, `plan.json`, the response snapshot, and
-`name-suggestions.yaml` inside the workspace. These contain student information;
+`names.yaml` inside the workspace. These contain student information;
 workspaces include a `.gitignore` excluding their contents. No Canvas changes
 occur during preview creation, including when `--dry-run` is supplied.
+The terminal preview uses a Rich table with student names, proposed and current
+grades, review counts, peer averages, submission status, and grading notes.
+Missing peer reviews and half-credit penalties are highlighted; the full
+missing-evaluation comment is shown once below the table.
 
-Unique roster names match automatically, ignoring case and whitespace. For other
-names, edit each suggestion's `selected_id` to the correct candidate's Canvas ID
-and rerun the preview with `--names-file ./peer-eval-pa3/name-suggestions.yaml`.
-Unedited suggestions never approve a fuzzy match. To preserve mappings across
-runs, keep a separate alias file. Both the original `Canonical Name: [aliases]`
-format and this stable-ID format work:
+Unique roster names match automatically, ignoring case and whitespace. The generated
+`names.yaml` lists every Canvas roster name, with a dictionary of observed spellings
+underneath. Numbers are occurrence counts for reference; matching ignores them.
+Unresolved names appear in `UNKNOWN` at the bottom:
 
 ```yaml
-students:
-  "1001":
-    name: Example Student
-    aliases: [Example S.]
+Example Student:
+  Example Student: 2
+Another Student: {}
+UNKNOWN:
+  Example S.: 1
 ```
+
+Move `Example S.: 1` from `UNKNOWN` under `Example Student`, then rerun with
+`--names-file ./peer-eval-pa3/names.yaml`. Leave `UNKNOWN: {}` when it is empty.
+Only the names you assign become approved aliases. The helper preserves approved
+spellings even when they are absent from the current responses. Students with
+identical roster names have Canvas IDs appended to their keys to distinguish them.
+Legacy `Canonical Name: [aliases]`, stable-ID `students` mappings, and the previous
+suggestion-file format remain accepted as inputs.
+
+If a teammate field contains several names separated by commas or `and`, the
+helper proposes a group in the same file, above `UNKNOWN`:
+
+```yaml
+MULTIPLE_NAMES:
+  "Bob Example, Casey Example":
+    approved: false
+    students:
+      - Bob Example
+      - Casey Example
+UNKNOWN: {}
+```
+
+Review and correct the proposed canonical roster names, then set `approved: true`
+and rerun with this file as `--names-file`. Do not copy the names to other entries.
+Each listed student receives one review with the original rating; the respondent
+still has only one submission. Proposed matches can be wrong, including when a
+comma means "Last, First", so splitting always requires approval. A unique exact
+roster name containing a comma is still matched as an individual. For ambiguous
+roster names use the displayed `Name [Canvas ID: 123]` label in `students`.
+
+To discard just that teammate entry, set `action: ignore` and `approved: true`
+on the group. Other usable ratings and the respondent's submission credit remain.
+Unapproved groups, invalid targets, self reviews, or overlapping individual/group
+reviews block publishing. The preview shows which groups are split, ignored, or
+awaiting approval. Group decisions are preserved when regenerating `names.yaml`.
 
 The latest complete response per resolved student/project replaces earlier
 responses. All independent reviewers' ratings count. Grades use the original

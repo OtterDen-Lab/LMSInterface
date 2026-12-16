@@ -265,12 +265,33 @@ def test_csv_preview_and_saved_publish_use_same_snapshot(tmp_path, monkeypatch):
             "2026-12-01",
             "--end-date",
             "2026-12-15",
+            "--google-client-secret",
+            str(tmp_path / "client.json"),
+            "--google-token-path",
+            str(tmp_path / "custom-token.json"),
         ]
     )
     plan = json.loads((work / "plan.json").read_text())
     assert plan["rows"][1]["score"] == 6
     assert (work / "responses.csv").read_text() == source.read_text()
     submission.edit.assert_not_called()
+    # A subsequent preview remembers both credential paths without extra flags.
+    main(
+        destination
+        + [
+            "--input-csv",
+            str(source),
+            "--class-name",
+            "CST334",
+            "--start-date",
+            "2026-12-01",
+            "--end-date",
+            "2026-12-15",
+        ]
+    )
+    saved = json.loads((work / "plan.json").read_text())
+    assert saved["google_auth"]["client_secret"] == str(tmp_path / "client.json")
+    assert saved["google_auth"]["token_path"] == str(tmp_path / "custom-token.json")
     # Publishing needs no access to the original CSV or Google services.
     source.unlink()
     monkeypatch.setattr("builtins.input", lambda _: "cancel")
@@ -317,3 +338,164 @@ def test_sheet_download_uses_gid_and_timezone(tmp_path, monkeypatch):
         range="'Form Responses'",
         valueRenderOption="FORMATTED_VALUE",
     )
+
+
+def test_preview_table_keeps_values_literal_and_comment_once():
+    from rich.console import Console
+
+    from lms_interface.peer_evaluation import preview
+
+    plan = publishing_plan()
+    plan["rows"][0]["name"] = "Alice [Example]"
+    output = io.StringIO()
+    preview(plan, console=Console(file=output, width=150, color_system=None))
+    rendered = output.getvalue()
+    assert "│" in rendered
+    assert "Alice [Example]" in rendered
+    assert "6.00 / 12.00" in rendered
+    assert "Reviews" in rendered
+    assert "Submitted" in rendered
+    assert "No peer reviews; no grade update" in rendered
+    assert "Half credit; email-ASAP comment" in rendered
+    assert rendered.count(MISSING_COMMENT) == 1
+
+
+def test_editable_names_round_trip_unknown_and_preserve_aliases(tmp_path):
+    import yaml
+
+    from lms_interface.peer_evaluation import editable_names
+
+    plan = evaluate([response(name="Al", peer="Bob Example")])
+    names = editable_names(ROSTER, plan)
+    assert list(names)[-1] == "UNKNOWN"
+    assert names["UNKNOWN"] == {"Al": 1}
+    assert names["Alice Example"] == {}
+    names["Alice Example"]["Al"] = names["UNKNOWN"].pop("Al")
+    names["Alice Example"]["Alice E."] = 0
+    source = tmp_path / "names.yaml"
+    source.write_text(yaml.safe_dump(names, sort_keys=False))
+    aliases = load_aliases(source, ROSTER)
+    resolved = evaluate([response(name="Al")], aliases=aliases)
+    assert not resolved["suggestions"]
+    updated = editable_names(ROSTER, resolved, source)
+    assert updated["Alice Example"]["Al"] == 1
+    assert "Alice E." in updated["Alice Example"]
+    assert updated["Bob Example"] == {"Bob Example": 1}
+    assert updated["UNKNOWN"] == {}
+
+
+def test_editable_names_duplicate_roster_names_use_explicit_ids(tmp_path):
+    import yaml
+
+    from lms_interface.peer_evaluation import editable_names
+
+    roster = [{"id": "1", "name": "Alex Example"}, {"id": "2", "name": "Alex Example"}]
+    names = editable_names(roster, {"observed_names": {}, "suggestions": []})
+    names["Alex Example [Canvas ID: 2]"]["Alex E."] = 1
+    source = tmp_path / "names.yaml"
+    source.write_text(yaml.safe_dump(names, sort_keys=False))
+    assert load_aliases(source, roster) == {"alex e.": "2"}
+
+
+def test_multiple_names_require_approval_and_round_trip(tmp_path):
+    import yaml
+
+    from lms_interface.peer_evaluation import editable_names, load_groups
+
+    entry = "Bob Example, Casey Example"
+    plan = evaluate([response(peer=entry)])
+    assert plan["errors"]
+    assert not plan["suggestions"]
+    assert all(row["score"] is None for row in plan["rows"])
+    assert plan["rows"][0]["submitted"]
+    names = editable_names(ROSTER, plan)
+    assert list(names)[-1] == "UNKNOWN"
+    assert names["MULTIPLE_NAMES"][entry] == {
+        "approved": False,
+        "students": ["Bob Example", "Casey Example"],
+    }
+    names["MULTIPLE_NAMES"][entry]["approved"] = True
+    source = tmp_path / "names.yaml"
+    source.write_text(yaml.safe_dump(names, sort_keys=False))
+    resolved = evaluate(
+        [response(peer=entry)],
+        aliases=load_aliases(source, ROSTER),
+        groups=load_groups(source),
+    )
+    assert not resolved["errors"]
+    assert [r["peer_reviews"] for r in resolved["rows"]] == [0, 1, 1]
+    assert [r["score"] for r in resolved["rows"]] == [None, 6, 6]
+    regenerated = editable_names(ROSTER, resolved, source)
+    assert regenerated["MULTIPLE_NAMES"][entry]["approved"] is True
+
+
+@pytest.mark.parametrize("delimiter", [", ", " and ", " AND "])
+def test_multiple_names_delimiters_and_ignore(delimiter):
+    entry = delimiter.join(["Bob Example", "Casey Example"])
+    plan = evaluate(
+        [response(peer=entry)],
+        groups={
+            entry.casefold(): {"approved": True, "action": "ignore", "students": []}
+        },
+    )
+    assert not plan["errors"]
+    assert plan["rows"][0]["submitted"]
+    assert all(row["peer_reviews"] == 0 for row in plan["rows"])
+    pending = evaluate([response(peer=entry)])
+    assert pending["multiple_names"][entry]["students"] == [
+        "Bob Example",
+        "Casey Example",
+    ]
+
+
+@pytest.mark.parametrize(
+    "students",
+    [
+        ["Bob Example", "Bob Example"],
+        ["Bob Example"],
+        ["Bob Example", "Unknown Person"],
+        ["Alice Example", "Bob Example"],
+    ],
+)
+def test_invalid_or_self_group_targets_block(students):
+    entry = "Bob Example and Casey Example"
+    plan = evaluate(
+        [response(peer=entry)],
+        groups={entry.casefold(): {"approved": True, "students": students}},
+    )
+    assert plan["errors"]
+    assert all(row["peer_reviews"] == 0 for row in plan["rows"])
+
+
+def test_group_and_individual_overlap_blocks_without_double_counting():
+    buffer = io.StringIO()
+    writer = csv.writer(buffer)
+    writer.writerow(HEADERS + HEADERS[-2:])
+    entry = "Bob Example, Casey Example"
+    writer.writerow(response() + [entry, 3])
+    plan = analyze(
+        buffer.getvalue(),
+        ROSTER,
+        {},
+        "CST334",
+        None,
+        datetime(2026, 12, 1, tzinfo=timezone.utc),
+        datetime(2026, 12, 15, tzinfo=timezone.utc),
+        timezone.utc,
+        12,
+        groups={
+            entry.casefold(): {
+                "approved": True,
+                "students": ["Bob Example", "Casey Example"],
+            }
+        },
+    )
+    assert plan["errors"]
+    assert plan["rows"][1]["peer_reviews"] == 1
+
+
+def test_composite_alias_cannot_silently_assign_group_to_one_student():
+    entry = "Bob Example, Casey Example"
+    plan = evaluate([response(peer=entry)], aliases={entry.casefold(): "2"})
+    assert plan["errors"]
+    assert all(row["peer_reviews"] == 0 for row in plan["rows"])

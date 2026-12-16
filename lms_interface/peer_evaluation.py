@@ -17,6 +17,10 @@ from urllib.parse import parse_qs, urlparse
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import yaml
+from rich import box
+from rich.console import Console
+from rich.table import Table
+from rich.text import Text
 
 DEFAULT_SHEET = "https://docs.google.com/spreadsheets/d/1lHFCd9VKClL-3mrcDhBoYZdsx0tyINQvxfWfa8iH-94/edit?gid=1463460555#gid=1463460555"
 MISSING_COMMENT = (
@@ -133,10 +137,16 @@ def load_aliases(path, roster):
             entries.extend((name, str(user_id)) for name in details.get("aliases", []))
     elif "suggestions" not in data:
         for name, alternatives in data.items():
+            if name in {"UNKNOWN", "MULTIPLE_NAMES"}:
+                continue
+            explicit = re.fullmatch(r"(.*) \[Canvas ID: (\d+)\]", name)
+            if explicit:
+                entries.extend((alias, explicit[2]) for alias in alternatives or {})
+                continue
             ids = by_name[key(name)]
             if len(ids) != 1:
                 raise ValueError(f"Alias target {name!r} is not a unique roster name")
-            entries.extend((alias, ids[0]) for alias in [name, *alternatives])
+            entries.extend((alias, ids[0]) for alias in [name, *(alternatives or {})])
     for suggestion in data.get("suggestions", []):
         if suggestion.get("selected_id") is not None:
             entries.append((suggestion["name"], str(suggestion["selected_id"])))
@@ -150,7 +160,74 @@ def load_aliases(path, roster):
     return aliases
 
 
-def analyze(text, roster, aliases, class_name, project_name, start, end, tz, maximum):
+def load_groups(path):
+    data = (yaml.safe_load(path.read_text()) or {}) if path else {}
+    groups = data.get("MULTIPLE_NAMES", {})
+    if not isinstance(groups, dict):
+        raise ValueError("MULTIPLE_NAMES must be a dictionary")
+    normalized = {}
+    for name, details in groups.items():
+        if not isinstance(details, dict):
+            raise ValueError(f"Invalid MULTIPLE_NAMES entry: {name}")
+        if key(name) in normalized:
+            raise ValueError(f"Duplicate MULTIPLE_NAMES entry: {name}")
+        if not isinstance(details.get("approved", False), bool):
+            raise ValueError(f"approved must be true or false for {name}")
+        if details.get("action", "split") not in {"split", "ignore"}:
+            raise ValueError(f"Unknown group action for {name}")
+        students = details.get("students", [])
+        if not isinstance(students, list) or not all(
+            isinstance(s, str) for s in students
+        ):
+            raise ValueError(f"students must be a list of roster names for {name}")
+        normalized[key(name)] = details
+    return normalized
+
+
+def editable_names(roster, plan, source=None):
+    """Group spellings under roster names, with unresolved spellings last."""
+    counts = defaultdict(int)
+    for student in roster:
+        counts[student["name"]] += 1
+    result = {}
+    labels = {}
+    for student in sorted(roster, key=lambda s: (key(s["name"]), s["id"])):
+        label = student["name"]
+        if counts[label] > 1 or label in {"UNKNOWN", "MULTIPLE_NAMES"}:
+            label += f" [Canvas ID: {student['id']}]"
+        labels[student["id"]] = label
+        result[label] = {}
+    # Preserve approved spellings even when absent from the current responses.
+    previous = (yaml.safe_load(source.read_text()) or {}) if source else {}
+    for label, names in previous.items():
+        if label in result and isinstance(names, (dict, list)):
+            result[label].update({name: 0 for name in names})
+    for user_id, names in plan["observed_names"].items():
+        result[labels[user_id]].update(names)
+    groups = dict(previous.get("MULTIPLE_NAMES", {}))
+    groups.update(plan.get("multiple_names", {}))
+    if groups:
+        result["MULTIPLE_NAMES"] = groups
+    result["UNKNOWN"] = {
+        s["name"]: len(s["rows"])
+        for s in sorted(plan["suggestions"], key=lambda s: key(s["name"]))
+    }
+    return result
+
+
+def analyze(
+    text,
+    roster,
+    aliases,
+    class_name,
+    project_name,
+    start,
+    end,
+    tz,
+    maximum,
+    groups=None,
+):
+    groups = groups or {}
     reader = csv.DictReader(io.StringIO(text))
     # Forms repeats each teammate question verbatim. Match pandas' historical
     # positional suffixes without losing those columns in DictReader.
@@ -202,13 +279,65 @@ def analyze(text, roster, aliases, class_name, project_name, start, end, tz, max
     for student in roster:
         lookup[key(student["name"])].append(student["id"])
     unresolved = {}
+    observed = defaultdict(lambda: defaultdict(int))
+    multiple = {}
+    labels = {f"{s['name']} [Canvas ID: {s['id']}]": s["id"] for s in roster}
+
+    def group_targets(name, number):
+        parts = [
+            p.strip() for p in re.split(r",|\s+and\s+", name, flags=re.I) if p.strip()
+        ]
+        details = groups.get(key(name))
+        if details is None:
+            if len(parts) < 2 or len(lookup[key(name)]) == 1:
+                return None
+            proposed = []
+            for part in parts:
+                candidates = sorted(
+                    roster,
+                    key=lambda s: difflib.SequenceMatcher(
+                        None, key(part), key(s["name"])
+                    ).ratio(),
+                    reverse=True,
+                )
+                candidate = candidates[0]
+                label = candidate["name"]
+                if len(lookup[key(label)]) != 1:
+                    label += f" [Canvas ID: {candidate['id']}]"
+                proposed.append(label)
+            details = {"approved": False, "students": proposed}
+        multiple[name] = details
+        if not details.get("approved", False):
+            errors.append(f"Row {number}: review MULTIPLE_NAMES entry for {name}")
+            return []
+        if details.get("action") == "ignore":
+            return []
+        targets = []
+        for student in details.get("students", []):
+            ids = lookup[key(student)]
+            target = labels.get(student) or (ids[0] if len(ids) == 1 else None)
+            if target is None:
+                errors.append(
+                    f"Row {number}: group target is not a unique roster name: {student}"
+                )
+                return []
+            targets.append(target)
+        if len(targets) < 2 or len(set(targets)) != len(targets):
+            errors.append(
+                f"Row {number}: group must contain at least two distinct roster students"
+            )
+            return []
+        return targets
 
     def resolve(name, number):
         name = (name or "").strip()
         if key(name) in aliases:
-            return aliases[key(name)]
+            user_id = aliases[key(name)]
+            observed[user_id][name] += 1
+            return user_id
         ids = lookup[key(name)]
         if len(ids) == 1:
+            observed[ids[0]][name] += 1
             return ids[0]
         if name not in unresolved:
             candidates = sorted(
@@ -257,15 +386,18 @@ def analyze(text, roster, aliases, class_name, project_name, start, end, tz, max
             name = (row.get(name_header) or "").strip()
             if key(name) in {"", "none", "n/a", "na"} or key(name).startswith("no "):
                 continue
-            user_id = resolve(name, number)
-            if user_id is None:
+            targets = group_targets(name, number)
+            if targets is None:
+                user_id = resolve(name, number)
+                targets = [user_id] if user_id is not None else []
+            if not targets:
                 continue
-            if user_id == reviewer or user_id in seen:
+            if reviewer in targets or any(user_id in seen for user_id in targets):
                 errors.append(
                     f"Row {number}: self or duplicate teammate rating for {name}"
                 )
                 continue
-            seen.add(user_id)
+            seen.update(targets)
             suffix = name_header[len("What is your teammate's name") :]
             try:
                 rating = float(
@@ -276,7 +408,8 @@ def analyze(text, roster, aliases, class_name, project_name, start, end, tz, max
             except (TypeError, ValueError):
                 errors.append(f"Row {number}: invalid rating for {name} (expected 1–5)")
                 continue
-            ratings[user_id].append(rating)
+            for user_id in targets:
+                ratings[user_id].append(rating)
     rows = []
     for student in roster:
         received = ratings[student["id"]]
@@ -309,35 +442,86 @@ def analyze(text, roster, aliases, class_name, project_name, start, end, tz, max
         "available_groups": dict(available),
         "selected_responses": len(selected),
         "retained_responses": len(latest),
+        "observed_names": {user_id: dict(names) for user_id, names in observed.items()},
+        "multiple_names": multiple,
     }
 
 
-def preview(plan):
-    print(
+def preview(plan, console=None):
+    console = console or Console()
+
+    def emit(message):
+        console.print(message, markup=False, highlight=False)
+
+    def points(value):
+        return "—" if value is None else f"{value:.2f}"
+
+    emit(
         f"Canvas {plan['api_url']} course {plan['course_id']} assignment {plan['assignment_id']}"
     )
-    print(f"Window: {plan['start']} through {plan['end']} ({plan['timezone']})")
+    emit(f"Window: {plan['start']} through {plan['end']} ({plan['timezone']})")
     if "class_name" in plan:
-        print(
+        emit(
             f"Class: {plan['class_name']}; project: {plan['project_name'] or 'selected group'}"
         )
-    print(
+    emit(
         f"Responses: {plan['selected_responses']} selected, {plan['retained_responses']} retained"
     )
+    table = Table(box=box.ROUNDED, header_style="bold", show_lines=True)
+    table.add_column("Student", ratio=2)
+    table.add_column("Grade", justify="right")
+    table.add_column("Current", justify="right")
+    table.add_column("Reviews", justify="right")
+    table.add_column("Peer avg", justify="right")
+    table.add_column("Submitted", justify="center")
+    table.add_column("Notes", ratio=2)
     for row in plan["rows"]:
-        print(
-            f"{row['id']} {row['name']}: {row['score']} / {plan['maximum']} "
-            f"({row['peer_reviews']} peer reviews; submitted={row['submitted']}) {row['note']}"
+        notes = []
+        if row["score"] is None:
+            notes.append("No peer reviews; no grade update")
+        elif not row["submitted"]:
+            notes.append("Half credit; email-ASAP comment")
+        if row.get("note") and row["score"] is not None:
+            notes.append(row["note"])
+        grade = (
+            "—"
+            if row["score"] is None
+            else f"{points(row['score'])} / {points(plan['maximum'])}"
         )
-        if row["comment"]:
-            print(f"  Comment: {row['comment']}")
-        if "previous_score" in row:
-            print(f"  Current Canvas score: {row['previous_score']}")
+        cells = [
+            row["name"],
+            grade,
+            points(row.get("previous_score")),
+            str(row["peer_reviews"]),
+            points(row.get("peer_average")),
+            "Yes" if row["submitted"] else "No",
+            "; ".join(notes),
+        ]
+        table.add_row(
+            *(Text(cell) for cell in cells), style="yellow" if notes else None
+        )
+    console.print(table)
+    comments = list(
+        dict.fromkeys(row["comment"] for row in plan["rows"] if row["comment"])
+    )
+    for comment in comments:
+        emit(f"Missing-evaluation comment: {comment}")
+    for name, details in plan.get("multiple_names", {}).items():
+        action = "ignored" if details.get("action") == "ignore" else "split"
+        status = action if details.get("approved") else "needs approval"
+        emit(f"MULTIPLE_NAMES ({status}): {name}")
+        if action == "split":
+            emit("  Students: " + "; ".join(details["students"]))
     for error in plan["errors"]:
-        print(f"BLOCKED: {error}")
+        emit(f"BLOCKED: {error}")
     if plan["suggestions"]:
-        print("BLOCKED: review name-suggestions.yaml and rerun with --names-file")
-    print("Available class/project groups:", plan["available_groups"])
+        emit(
+            "BLOCKED: move names from UNKNOWN under the correct student in names.yaml, then rerun with --names-file"
+        )
+    if plan["errors"]:
+        emit("Available class/project groups:")
+        for group, count in plan["available_groups"].items():
+            emit(f"  {group}: {count} responses")
 
 
 def publish(plan, course, work_dir, confirm=None):
@@ -420,7 +604,7 @@ def main(argv=None):
     parser.add_argument(
         "--google-token-path",
         type=Path,
-        default=Path.home() / ".tokens/lms-peer-eval-sheets.json",
+        help="Saved login token (remembered in this workspace)",
     )
     parser.add_argument("--google-oauth-port", type=int, default=8765)
     parser.add_argument("--prod", action="store_true")
@@ -445,6 +629,17 @@ def run(args):
     interface = CanvasInterface(prod=args.prod, privacy_mode="none")
     course = interface.get_course(args.course_id)
     plan_path = args.work_dir / "plan.json"
+    # Only paths are persisted, never OAuth secrets or access tokens.
+    saved = json.loads(plan_path.read_text()) if plan_path.exists() else {}
+    auth = saved.get("google_auth", {})
+    if args.google_client_secret is None and auth.get("client_secret"):
+        args.google_client_secret = Path(auth["client_secret"])
+    if args.google_token_path is None:
+        args.google_token_path = (
+            Path(auth["token_path"])
+            if auth.get("token_path")
+            else Path.home() / ".tokens/lms-peer-eval-sheets.json"
+        )
     api_url = interface.canvas_url
     if args.push:
         plan = json.loads(plan_path.read_text())
@@ -514,6 +709,7 @@ def run(args):
         end,
         tz,
         maximum,
+        groups=load_groups(args.names_file),
     )
     for row in plan["rows"]:
         row["previous_score"] = assignment.assignment.get_submission(
@@ -522,6 +718,14 @@ def run(args):
     plan.update(
         {
             "aliases": aliases,
+            "google_auth": {
+                "client_secret": (
+                    str(args.google_client_secret.expanduser().resolve())
+                    if args.google_client_secret
+                    else None
+                ),
+                "token_path": str(args.google_token_path.expanduser().resolve()),
+            },
             "version": 1,
             "course_id": args.course_id,
             "assignment_id": args.assignment_id,
@@ -538,8 +742,12 @@ def run(args):
     args.work_dir.mkdir(parents=True, exist_ok=True)
     (args.work_dir / ".gitignore").write_text("*\n")
     (args.work_dir / "responses.csv").write_text(text)
-    (args.work_dir / "name-suggestions.yaml").write_text(
-        yaml.safe_dump({"suggestions": plan["suggestions"]}, sort_keys=False)
+    names = editable_names(roster, plan, args.names_file)
+    (args.work_dir / "names.yaml").write_text(
+        "# Move spellings from UNKNOWN under the correct Canvas student.\n"
+        "# Numbers are occurrence counts for reference; matching uses the names only.\n"
+        "# MULTIPLE_NAMES: review proposed students, then set approved: true.\n"
+        + yaml.safe_dump(names, sort_keys=False, allow_unicode=True)
     )
     save_json(plan_path, plan)
     with (args.work_dir / "scores.csv").open("w", newline="") as handle:
