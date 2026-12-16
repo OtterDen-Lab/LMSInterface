@@ -345,7 +345,7 @@ Options:
   default to America/Los_Angeles.
 - `--project-name PA3`: select a project when the window includes multiple projects.
 - `--names-file names.yaml`: import approved aliases or reviewed suggestions.
-- `--prod`: use production Canvas credentials; include this on both commands.
+- `--prod`: use production Canvas credentials.
 
 The preview writes `scores.csv`, `plan.json`, the response snapshot, and
 `names.yaml` inside the workspace. These contain student information;
@@ -353,6 +353,8 @@ workspaces include a `.gitignore` excluding their contents. No Canvas changes
 occur during preview creation, including when `--dry-run` is supplied.
 The terminal preview uses a Rich table with student names, proposed and current
 grades, review counts, peer averages, submission status, and grading notes.
+Teammate comments appear as bullets in a column capped at 40 characters wide,
+wrapping as needed. They are saved in the local preview and CSV, not sent to Canvas.
 Missing peer reviews and half-credit penalties are highlighted; the full
 missing-evaluation comment is shown once below the table.
 
@@ -422,17 +424,28 @@ lms-interface-helper peer-eval --course-id 123 --assignment-id 456 \
 ```
 
 The helper rechecks the roster, assignment points, and existing grades, displays
-changes, and requires typing `PUSH`. This explicitly replaces grades, including
+changes, and asks for confirmation (`y`, `yes`, or `push`, ignoring capitalization;
+Enter cancels). This explicitly replaces grades, including
 lowering a previous grade. Missing-evaluation comments are native Canvas text
 comments; existing comments remain. The implementation uses the
 [Canvas submission update API](https://developerdocs.instructure.com/services/canvas/resources/submissions).
+
+If you add `--prod --push` to a workspace previewed against DEV, the helper
+rebuilds the plan using the saved response snapshot, time window, and edited
+`names.yaml`, checking all names against the production roster. It uses production
+student IDs, assignment points, and current grades and shows the updated preview
+before confirmation. You do not need a new workspace or to redo valid name matches.
+The workspace's `names.yaml` is reused automatically when `--names-file` is omitted.
+Unknown or ambiguous names still need review. Destination-specific plans and upload
+journals keep DEV completions from skipping production uploads; switching back to
+a destination with upload history resumes its saved plan for the same responses.
 
 Unresolved names, invalid data, empty selections, and mixed projects block
 publishing. The push command uses the saved snapshot rather than downloading
 fresh responses. After publishing begins, use a new workspace for a fresh preview.
 Retry `--push` in the same workspace to skip successfully completed students. If
 an API write fails with an uncertain outcome, publishing stops: inspect Canvas
-before retrying. In `publish-state.json`, mark that student's entry `done` if the
+before retrying. In the destination's `publish-state-<id>.json`, mark that student's entry `done` if the
 intended grade and comment were applied, or remove the entry only after verifying
 that neither was applied. A changed existing grade requires a fresh preview.
 Run only one command at a time against a workspace.

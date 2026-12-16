@@ -379,6 +379,7 @@ def analyze(
         if previous is None or when > previous[1]:
             latest[dedup] = (number, when, project, row)
     ratings = defaultdict(list)
+    teammate_comments = defaultdict(list)
     submitted = {user_id for user_id, _ in latest}
     for (reviewer, _), (number, _, _, row) in latest.items():
         seen = set()
@@ -410,6 +411,14 @@ def analyze(
                 continue
             for user_id in targets:
                 ratings[user_id].append(rating)
+                comment_suffix = suffix[1:] if suffix.startswith("?") else suffix
+                comment = (
+                    row.get(f"Any specific comments?{comment_suffix}")
+                    or row.get(f"Any specific comments?{suffix}")
+                    or ""
+                ).strip()
+                if comment:
+                    teammate_comments[user_id].append(comment)
     rows = []
     for student in roster:
         received = ratings[student["id"]]
@@ -427,6 +436,7 @@ def analyze(
                 **student,
                 "peer_average": avg,
                 "peer_reviews": len(received),
+                "teammate_comments": teammate_comments[student["id"]],
                 "submitted": has_self,
                 "score": score,
                 "comment": (
@@ -475,6 +485,7 @@ def preview(plan, console=None):
     table.add_column("Peer avg", justify="right")
     table.add_column("Submitted", justify="center")
     table.add_column("Notes", ratio=2)
+    table.add_column("Teammate comments", width=40, max_width=40, overflow="fold")
     for row in plan["rows"]:
         notes = []
         if row["score"] is None:
@@ -496,6 +507,11 @@ def preview(plan, console=None):
             points(row.get("peer_average")),
             "Yes" if row["submitted"] else "No",
             "; ".join(notes),
+            "\n".join(
+                f"• {' '.join(comment.split())}"
+                for comment in row.get("teammate_comments", [])
+            )
+            or "—",
         ]
         table.add_row(
             *(Text(cell) for cell in cells), style="yellow" if notes else None
@@ -518,18 +534,120 @@ def preview(plan, console=None):
         emit(
             "BLOCKED: move names from UNKNOWN under the correct student in names.yaml, then rerun with --names-file"
         )
+        for suggestion in sorted(plan["suggestions"], key=lambda s: key(s["name"])):
+            emit(f"  Unresolved: {suggestion['name']}")
     if plan["errors"]:
         emit("Available class/project groups:")
         for group, count in plan["available_groups"].items():
             emit(f"  {group}: {count} responses")
 
 
+def publish_state_path(plan, work_dir):
+    destination = json.dumps(
+        [plan["api_url"], plan["course_id"], plan["assignment_id"]]
+    )
+    digest = hashlib.sha256(destination.encode()).hexdigest()[:16]
+    return work_dir / f"publish-state-{digest}.json"
+
+
+def retarget_plan(saved, args, course, api_url):
+    """Recalculate a saved snapshot against a different Canvas destination."""
+    destination = {
+        "api_url": api_url,
+        "course_id": args.course_id,
+        "assignment_id": args.assignment_id,
+    }
+    state_path = publish_state_path(destination, args.work_dir)
+    archived = state_path.with_name(state_path.name.replace("publish-state-", "plan-"))
+    if state_path.exists():
+        if not archived.exists():
+            raise ValueError(
+                "Requested destination has publishing history without a saved preview; use a new workspace with the same --names-file"
+            )
+        plan = json.loads(archived.read_text())
+        if plan["source_sha256"] != saved["source_sha256"]:
+            raise ValueError(
+                "Requested destination has history for different responses; use a new workspace with the same --names-file"
+            )
+        save_preview(plan, args.work_dir)
+        print("Resuming the existing saved preview for this Canvas destination.")
+        return plan
+    assignment = course.get_assignment(args.assignment_id)
+    if assignment is None:
+        raise ValueError("Assignment not found in the requested destination")
+    maximum = float(assignment.assignment.points_possible or 0)
+    if not math.isfinite(maximum) or maximum <= 0:
+        raise ValueError("Assignment must have positive finite points_possible")
+    roster = [
+        {"id": str(s.id), "name": s.name}
+        for s in course.get_students(include_names=True)
+    ]
+    if not roster:
+        raise ValueError("Canvas roster is empty")
+    snapshot_bytes = (args.work_dir / "responses.csv").read_bytes()
+    if hashlib.sha256(snapshot_bytes).hexdigest() != saved["source_sha256"]:
+        raise ValueError("Saved response snapshot changed; create a fresh preview")
+    snapshot = snapshot_bytes.decode("utf-8")
+    names_file = args.names_file or args.work_dir / "names.yaml"
+    plan = analyze(
+        snapshot,
+        roster,
+        load_aliases(names_file, roster),
+        saved["class_name"],
+        saved["project_name"],
+        datetime.fromisoformat(saved["start"]),
+        datetime.fromisoformat(saved["end"]),
+        ZoneInfo(saved["timezone"]),
+        maximum,
+        groups=load_groups(names_file),
+    )
+    for row in plan["rows"]:
+        row["previous_score"] = assignment.assignment.get_submission(
+            int(row["id"])
+        ).score
+    result = {
+        **saved,
+        **plan,
+        "course_id": args.course_id,
+        "assignment_id": args.assignment_id,
+        "api_url": api_url,
+        "maximum": maximum,
+        "aliases": load_aliases(names_file, roster),
+    }
+    names = editable_names(roster, result, names_file)
+    (args.work_dir / "names.yaml").write_text(
+        yaml.safe_dump(names, sort_keys=False, allow_unicode=True)
+    )
+    save_preview(result, args.work_dir)
+    print(
+        "Rebuilt preview for the requested Canvas destination using saved responses and name mappings."
+    )
+    return result
+
+
+def save_preview(plan, work_dir):
+    state_path = publish_state_path(plan, work_dir)
+    archive = state_path.with_name(state_path.name.replace("publish-state-", "plan-"))
+    save_json(archive, plan)
+    save_json(work_dir / "plan.json", plan)
+    with (work_dir / "scores.csv").open("w", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=list(plan["rows"][0]))
+        writer.writeheader()
+        writer.writerows(
+            {**row, "teammate_comments": "\n".join(row.get("teammate_comments", []))}
+            for row in plan["rows"]
+        )
+
+
 def publish(plan, course, work_dir, confirm=None):
     if confirm is None:
         confirm = input
     if plan["errors"] or plan["suggestions"]:
+        preview(plan)
         raise ValueError(
-            "Resolve preview errors and name suggestions before publishing"
+            "Resolve the blockers shown above, then rerun without --push to rebuild "
+            "the preview using --names-file. Review the new preview before --push. "
+            "Publishing uses the saved plan; it does not re-read name mappings."
         )
     assignment = course.get_assignment(plan["assignment_id"]).assignment
     if assignment.points_possible != plan["maximum"]:
@@ -537,7 +655,7 @@ def publish(plan, course, work_dir, confirm=None):
     current_ids = {str(s.id) for s in course.get_students(include_names=True)}
     if current_ids != {r["id"] for r in plan["rows"]}:
         raise ValueError("Roster changed; create a fresh preview")
-    state_path = work_dir / "publish-state.json"
+    state_path = publish_state_path(plan, work_dir)
     state = json.loads(state_path.read_text()) if state_path.exists() else {}
     submissions = {}
     for row in plan["rows"]:
@@ -562,10 +680,9 @@ def publish(plan, course, work_dir, confirm=None):
     if not submissions:
         print("No remaining grades to publish")
         return
-    if (
-        confirm("Type PUSH to replace the displayed Canvas grades and add comments: ")
-        != "PUSH"
-    ):
+    if confirm(
+        "Replace the displayed Canvas grades and add comments? [y/N]: "
+    ).strip().casefold() not in {"y", "yes", "push"}:
         print("Cancelled")
         return
     for row in plan["rows"]:
@@ -641,6 +758,20 @@ def run(args):
             else Path.home() / ".tokens/lms-peer-eval-sheets.json"
         )
     api_url = interface.canvas_url
+    legacy_state = args.work_dir / "publish-state.json"
+    if legacy_state.exists() and saved:
+        target_state = publish_state_path(saved, args.work_dir)
+        if target_state.exists():
+            raise ValueError(
+                "Both legacy and destination-specific publishing journals exist; reconcile them before continuing"
+            )
+        archive = target_state.with_name(
+            target_state.name.replace("publish-state-", "plan-")
+        )
+        save_json(archive, saved)
+        legacy_state.rename(target_state)
+    if args.names_file is None and (args.work_dir / "names.yaml").exists():
+        args.names_file = args.work_dir / "names.yaml"
     if args.push:
         plan = json.loads(plan_path.read_text())
         if (plan["course_id"], plan["assignment_id"], plan["api_url"]) != (
@@ -648,9 +779,7 @@ def run(args):
             args.assignment_id,
             api_url,
         ):
-            raise ValueError(
-                "Saved preview destination differs from requested Canvas destination"
-            )
+            plan = retarget_plan(plan, args, course, api_url)
         publish(plan, course, args.work_dir)
         return
     if not args.class_name:
@@ -662,7 +791,12 @@ def run(args):
     weeks = args.weeks_back if args.weeks_back is not None else 3
     if not math.isfinite(weeks) or weeks <= 0:
         raise ValueError("--weeks-back must be positive and finite")
-    if (args.work_dir / "publish-state.json").exists():
+    destination = {
+        "api_url": api_url,
+        "course_id": args.course_id,
+        "assignment_id": args.assignment_id,
+    }
+    if publish_state_path(destination, args.work_dir).exists():
         raise ValueError(
             "This workspace has publishing history; use a new --work-dir for a fresh preview"
         )
@@ -741,7 +875,7 @@ def run(args):
     )
     args.work_dir.mkdir(parents=True, exist_ok=True)
     (args.work_dir / ".gitignore").write_text("*\n")
-    (args.work_dir / "responses.csv").write_text(text)
+    (args.work_dir / "responses.csv").write_bytes(text.encode("utf-8"))
     names = editable_names(roster, plan, args.names_file)
     (args.work_dir / "names.yaml").write_text(
         "# Move spellings from UNKNOWN under the correct Canvas student.\n"
@@ -749,11 +883,7 @@ def run(args):
         "# MULTIPLE_NAMES: review proposed students, then set approved: true.\n"
         + yaml.safe_dump(names, sort_keys=False, allow_unicode=True)
     )
-    save_json(plan_path, plan)
-    with (args.work_dir / "scores.csv").open("w", newline="") as handle:
-        writer = csv.DictWriter(handle, fieldnames=list(plan["rows"][0]))
-        writer.writeheader()
-        writer.writerows(plan["rows"])
+    save_preview(plan, args.work_dir)
     preview(plan)
     print(
         f"Saved preview to {plan_path}. Use --push with the same destination and workspace to publish."

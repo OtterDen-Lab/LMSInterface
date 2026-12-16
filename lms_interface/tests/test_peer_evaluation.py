@@ -169,12 +169,13 @@ def fake_course():
     return course, submission
 
 
-def test_confirmed_publish_and_retry_do_not_duplicate(tmp_path):
+@pytest.mark.parametrize("answer", ["PUSH", "push", " Push ", "y", "YES"])
+def test_confirmed_publish_and_retry_do_not_duplicate(tmp_path, answer):
     course, submission = fake_course()
     plan = publishing_plan()
     publish(plan, course, tmp_path, confirm=lambda _: "no")
     submission.edit.assert_not_called()
-    publish(plan, course, tmp_path, confirm=lambda _: "PUSH")
+    publish(plan, course, tmp_path, confirm=lambda _: answer)
     submission.edit.assert_called_once_with(
         submission={"posted_grade": 6}, comment={"text_comment": MISSING_COMMENT}
     )
@@ -182,16 +183,18 @@ def test_confirmed_publish_and_retry_do_not_duplicate(tmp_path):
     assert submission.edit.call_count == 1
 
 
-def test_changed_grade_and_unresolved_names_block(tmp_path):
+def test_changed_grade_and_unresolved_names_block(tmp_path, capsys):
     course, submission = fake_course()
     plan = publishing_plan()
     submission.score = 8
     with pytest.raises(ValueError, match="score changed"):
         publish(plan, course, tmp_path)
-    plan["suggestions"] = ["unresolved"]
+    plan["suggestions"] = [{"name": "Unresolved Example"}]
     with pytest.raises(ValueError, match="Resolve"):
         publish(plan, course, tmp_path)
     submission.edit.assert_not_called()
+    output = capsys.readouterr().out
+    assert "Unresolved: Unresolved Example" in output
 
 
 def test_uncertain_write_stops_retry(tmp_path):
@@ -348,7 +351,7 @@ def test_preview_table_keeps_values_literal_and_comment_once():
     plan = publishing_plan()
     plan["rows"][0]["name"] = "Alice [Example]"
     output = io.StringIO()
-    preview(plan, console=Console(file=output, width=150, color_system=None))
+    preview(plan, console=Console(file=output, width=200, color_system=None))
     rendered = output.getvalue()
     assert "│" in rendered
     assert "Alice [Example]" in rendered
@@ -499,3 +502,158 @@ def test_composite_alias_cannot_silently_assign_group_to_one_student():
     plan = evaluate([response(peer=entry)], aliases={entry.casefold(): "2"})
     assert plan["errors"]
     assert all(row["peer_reviews"] == 0 for row in plan["rows"])
+
+
+def test_teammate_comments_use_latest_response_and_follow_approved_groups():
+    buffer = io.StringIO()
+    writer = csv.writer(buffer)
+    writer.writerow(HEADERS + ["Any specific comments?"])
+    entry = "Bob Example, Casey Example"
+    writer.writerow(response(peer=entry) + ["Old comment"])
+    writer.writerow(
+        response(peer=entry, date="12/11/2026 12:00:00") + ["Helpful [teammates]"]
+    )
+    writer.writerow(response(name="Bob Example", peer="Casey Example") + [" "])
+    plan = analyze(
+        buffer.getvalue(),
+        ROSTER,
+        {},
+        "CST334",
+        None,
+        datetime(2026, 12, 1, tzinfo=timezone.utc),
+        datetime(2026, 12, 15, tzinfo=timezone.utc),
+        timezone.utc,
+        12,
+        groups={
+            entry.casefold(): {
+                "approved": True,
+                "students": ["Bob Example", "Casey Example"],
+            }
+        },
+    )
+    assert not plan["errors"]
+    assert plan["rows"][0]["teammate_comments"] == []
+    assert plan["rows"][1]["teammate_comments"] == ["Helpful [teammates]"]
+    assert plan["rows"][2]["teammate_comments"] == ["Helpful [teammates]"]
+
+
+def test_preview_teammate_comments_bulleted_and_wrapped():
+    from rich.console import Console
+
+    from lms_interface.peer_evaluation import preview
+
+    plan = publishing_plan()
+    plan["rows"][1]["teammate_comments"] = [
+        "Helpful [teammate] who consistently explained difficult material clearly and patiently.",
+        "Always on time.",
+    ]
+    output = io.StringIO()
+    preview(plan, Console(file=output, width=200, color_system=None))
+    rendered = output.getvalue()
+    assert "Teammate comments" in rendered
+    assert "• Helpful [teammate]" in rendered
+    assert "• Always on time." in rendered
+    assert "patiently." in rendered
+    assert plan["rows"][1]["teammate_comments"][0] not in rendered
+
+
+def test_switch_to_prod_reuses_mappings_and_snapshot_with_separate_history(
+    tmp_path, monkeypatch
+):
+    import json
+
+    import yaml
+
+    from lms_interface import canvas_interface
+    from lms_interface.peer_evaluation import main, publish_state_path
+
+    dev, dev_submission = fake_course()
+    dev.get_students.return_value = [SimpleNamespace(**s) for s in ROSTER]
+    prod, prod_submission = fake_course()
+    prod_roster = [{**s, "id": str(int(s["id"]) + 100)} for s in ROSTER]
+    prod.get_students.return_value = [SimpleNamespace(**s) for s in prod_roster]
+    prod.get_assignment.return_value.assignment.points_possible = 24
+    prod_submission.score = 4
+
+    def interface(**kwargs):
+        instance = Mock(
+            canvas_url=(
+                "https://prod.example" if kwargs["prod"] else "https://dev.example"
+            )
+        )
+        instance.get_course.return_value = prod if kwargs["prod"] else dev
+        return instance
+
+    monkeypatch.setattr(canvas_interface, "CanvasInterface", interface)
+    source = tmp_path / "source.csv"
+    buffer = io.StringIO()
+    writer = csv.writer(buffer)
+    writer.writerow(HEADERS)
+    writer.writerow(response(peer="Bobby"))
+    source.write_text(buffer.getvalue())
+    monkeypatch.setattr(
+        "lms_interface.peer_evaluation.download_sheet",
+        lambda *args: (buffer.getvalue(), "UTC"),
+    )
+    work = tmp_path / "work"
+    destination = [
+        "--course-id",
+        "10",
+        "--assignment-id",
+        "99",
+        "--work-dir",
+        str(work),
+    ]
+    main(
+        destination
+        + [
+            "--class-name",
+            "CST334",
+            "--start-date",
+            "2026-12-01",
+            "--end-date",
+            "2026-12-15",
+        ]
+    )
+    old = json.loads((work / "plan.json").read_text())
+    assert b"\r\n" in (work / "responses.csv").read_bytes()
+    names = yaml.safe_load((work / "names.yaml").read_text())
+    names["Bob Example"]["Bobby"] = names["UNKNOWN"].pop("Bobby")
+    (work / "names.yaml").write_text(yaml.safe_dump(names, sort_keys=False))
+    (work / "publish-state.json").write_text(json.dumps({"2": "done"}))
+    source.unlink()
+    monkeypatch.setattr("builtins.input", lambda _: "y")
+    main(destination + ["--prod", "--push"])
+    plan = json.loads((work / "plan.json").read_text())
+    assert not plan["suggestions"]
+    assert plan["start"] == old["start"] and plan["end"] == old["end"]
+    assert plan["source_sha256"] == old["source_sha256"]
+    assert plan["api_url"] == "https://prod.example"
+    assert plan["rows"][1]["id"] == "102"
+    assert plan["rows"][1]["previous_score"] == 4
+    assert plan["rows"][1]["score"] == 12
+    dev_submission.edit.assert_not_called()
+    prod.get_assignment.return_value.assignment.get_submission.assert_called_with(
+        102, include=["submission_comments"]
+    )
+    prod_submission.edit.assert_called_once_with(
+        submission={"posted_grade": 12}, comment={"text_comment": MISSING_COMMENT}
+    )
+    assert json.loads(publish_state_path(old, work).read_text()) == {"2": "done"}
+    assert json.loads(publish_state_path(plan, work).read_text()) == {"102": "done"}
+
+
+def test_retarget_still_rejects_modified_snapshot(tmp_path):
+    import hashlib
+
+    from lms_interface.peer_evaluation import retarget_plan
+
+    course, submission = fake_course()
+    course.get_students.return_value = [SimpleNamespace(**s) for s in ROSTER]
+    original = b"Timestamp,Class\r\nunchanged,data\r\n"
+    (tmp_path / "responses.csv").write_bytes(original + b"extra,row\r\n")
+    plan = {"source_sha256": hashlib.sha256(original).hexdigest()}
+    args = SimpleNamespace(work_dir=tmp_path, course_id=10, assignment_id=99)
+    with pytest.raises(ValueError, match="snapshot changed"):
+        retarget_plan(plan, args, course, "https://prod.example")
+    submission.edit.assert_not_called()
