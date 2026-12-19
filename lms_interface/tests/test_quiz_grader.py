@@ -15,6 +15,13 @@ from lms_interface.quiz_grader import (
 )
 
 
+class NoShuffle:
+  """Keeps Canvas order so tests can assert on sequence."""
+
+  def shuffle(self, items):
+    pass
+
+
 def essay(qid, slot, points=2, text="<p>Explain recursion.</p>"):
   return question_spec_from_canvas(
     SimpleNamespace(id=qid, question_type="essay_question", question_name=f"Essay {qid}",
@@ -69,14 +76,42 @@ def test_build_queue_groups_variants_and_skips_graded():
                                                        {"question_id": 3, "points": 2,
                                                         "correct": True, "text": "z"}]}),
   ]
-  queue = build_queue(loaded_quiz(attempts, [a, b, other], ["Q1", "Q2"]))
+  queue = build_queue(loaded_quiz(attempts, [a, b, other], ["Q1", "Q2"]), rng=NoShuffle())
   assert list(queue) == ["Q1", "Q2"]
   assert [i.user_id for i in queue["Q1"]] == [1]
   assert [(i.user_id, i.spec.question_id) for i in queue["Q2"]] == [(1, 1), (3, 1), (2, 2)]
 
-  regrade = build_queue(loaded_quiz(attempts, [a, b, other], ["Q1", "Q2"]), regrade=True)
+  regrade = build_queue(loaded_quiz(attempts, [a, b, other], ["Q1", "Q2"]), regrade=True,
+                        rng=NoShuffle())
   assert [i.user_id for i in regrade["Q1"]] == [1, 3]
   assert regrade["Q1"][1].expected_graded and regrade["Q1"][1].expected_points == 2
+
+
+def test_build_queue_shuffles_each_question_independently():
+  import random
+
+  q1, q2, v1, v2 = essay(1, "Q1"), essay(2, "Q2"), essay(3, "Q3"), essay(4, "Q3")
+  attempts = [
+    (f"Student {u}", u, {"attempt": 1, "submission_data": [
+      ungraded(1, "a"), ungraded(2, "b"), ungraded(3 if u % 2 else 4, "c")]})
+    for u in range(1, 41)
+  ]
+  loaded = loaded_quiz(attempts, [q1, q2, v1, v2], ["Q1", "Q2", "Q3"])
+  queue = build_queue(loaded, rng=random.Random(7))
+  order = {slot: [i.user_id for i in items] for slot, items in queue.items()}
+
+  canvas_order = list(range(1, 41))
+  assert sorted(order["Q1"]) == canvas_order
+  assert order["Q1"] != canvas_order
+  assert order["Q1"] != order["Q2"]  # each question gets its own order
+  # Variants stay grouped even after shuffling.
+  variants = [i.spec.question_id for i in queue["Q3"]]
+  assert variants == sorted(variants, key=variants.index)
+  assert len({tuple(variants[:20]), tuple(variants[20:])}) == 2
+
+  # A seeded rng reproduces the same order.
+  again = build_queue(loaded, rng=random.Random(7))
+  assert [i.user_id for i in again["Q1"]] == order["Q1"]
 
 
 # ---- session -------------------------------------------------------------------
@@ -98,7 +133,7 @@ def session_for(inputs, writer, n=3):
   spec = essay(1, "Q1")
   attempts = [(f"Student {u}", u, {"attempt": 1, "submission_data": [ungraded(1, f"answer {u}")]})
               for u in range(1, n + 1)]
-  queue = build_queue(loaded_quiz(attempts, [spec], ["Q1"]))
+  queue = build_queue(loaded_quiz(attempts, [spec], ["Q1"]), rng=NoShuffle())
   out = io.StringIO()
   feed = iter(inputs)
   session = GradingSession(queue, writer, console=Console(file=out, width=100),

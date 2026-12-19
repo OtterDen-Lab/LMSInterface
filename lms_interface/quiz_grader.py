@@ -6,6 +6,9 @@ be compared side by side. Each score (and optional comment) is written to
 Canvas as soon as it is entered, so quitting part way loses nothing and the
 next run resumes with whatever is still ungraded.
 
+Answers are shuffled independently for each question, so the same students
+aren't always graded first (or last, when the grader is tired).
+
 Input at the prompt::
 
     2                 score 2
@@ -20,6 +23,7 @@ from __future__ import annotations
 
 import dataclasses
 import html
+import random
 import re
 from collections import Counter
 from typing import Any, Callable, Optional, Protocol
@@ -62,8 +66,19 @@ class GradeItem:
         return self.scored is not None
 
 
-def build_queue(loaded: LoadedQuiz, *, regrade: bool = False) -> dict[str, list[GradeItem]]:
-    """Group essay/file-upload answers by question column, variants kept together."""
+def build_queue(
+    loaded: LoadedQuiz,
+    *,
+    regrade: bool = False,
+    rng: Optional[random.Random] = None,
+) -> dict[str, list[GradeItem]]:
+    """Group essay/file-upload answers by question column, variants kept together.
+
+    Within each question the student order is shuffled independently (pass a
+    seeded ``rng`` to reproduce an order). Variants stay grouped so the
+    question text only changes when the variant does.
+    """
+    rng = rng or random.Random()
     by_slot: dict[str, list[GradeItem]] = {}
     for label, user_id, chosen in loaded.attempts:
         for answer in chosen["submission_data"]:
@@ -83,6 +98,7 @@ def build_queue(loaded: LoadedQuiz, *, regrade: bool = False) -> dict[str, list[
     queue = {}
     for slot in sorted(by_slot, key=lambda s: slot_order.get(s, len(slot_order))):
         items = by_slot[slot]
+        rng.shuffle(items)
         variant_order = {qid: i for i, qid in
                          enumerate(dict.fromkeys(i.spec.question_id for i in items))}
         queue[slot] = sorted(items, key=lambda i: variant_order[i.spec.question_id])

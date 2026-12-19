@@ -1454,7 +1454,7 @@ def main():
             quiz_id=args.quiz_id,
             assignment_id=None if args.quiz_id else args.assignment_id,
         )
-        queue = build_queue(loaded, regrade=args.regrade)
+        queue = build_queue(loaded, regrade=args.regrade)  # shuffled per question
         base_url = canvas_course.canvas_interface.canvas_url.rstrip("/")
 
         def speedgrader_url(item):
