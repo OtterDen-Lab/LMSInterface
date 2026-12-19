@@ -1205,7 +1205,6 @@ class CanvasQuiz(LMSWrapper):
     super().__init__(_inner=canvasapi_quiz)
 
   def get_quiz_submissions(self, **kwargs) -> list[QuizSubmission]:
-    print("\n\n\nGET QUIZ SUBMISSIONS\n\n\n")
     """
     Get all quiz submissions with student responses
     :param kwargs: Additional parameters for filtering

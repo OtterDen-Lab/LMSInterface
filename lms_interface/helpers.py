@@ -909,6 +909,7 @@ def main():
         "peer-review-complete": ("peer_review_complete", False),
         "peer-review-push": ("peer_review_push", False),
         "get-quiz-results": ("get_quiz_results", False),
+        "quiz-cleanup": ("quiz_cleanup", False),
         "download-submissions": ("download_assignment_submissions", True),
         "download-all-feedback": ("download_all_feedback", True),
     }
@@ -1001,7 +1002,23 @@ def main():
     parser.add_argument(
         "--output",
         type=Path,
-        help="Output path (peer-review-summary or get-quiz-results)",
+        help="Output path (peer-review-summary, get-quiz-results, or quiz-cleanup CSV)",
+    )
+    parser.add_argument(
+        "--rel-tol",
+        type=float,
+        default=1e-3,
+        help="Relative tolerance for non-integer answers (quiz-cleanup, default 1e-3)",
+    )
+    parser.add_argument(
+        "--unordered-lists",
+        action="store_true",
+        help="Accept list answers in any order (quiz-cleanup)",
+    )
+    parser.add_argument(
+        "--show-handled",
+        action="store_true",
+        help="Also show matches whose score is already at or above the fix (quiz-cleanup)",
     )
     parser.add_argument(
         "--download-dir",
@@ -1132,6 +1149,8 @@ def main():
         "peer_review_complete",
     }:
         parser.error("--work-dir is only supported by peer-review workspace commands")
+    if helper_func_name == "quiz_cleanup" and args.quiz_id is None and args.assignment_id is None:
+        parser.error("--quiz-id or --assignment-id is required for 'quiz-cleanup'")
     if helper_func_name == "get_quiz_results" and args.quiz_id is None:
         parser.error("--quiz-id is required for 'get-quiz-results'")
     if helper_func_name == "peer_review_push" and args.dry_run and args.push:
@@ -1344,6 +1363,25 @@ def main():
             log.info("Exported %d student-analysis response rows to %s", count, args.output)
         else:
             log.info("Printed %d student-analysis response rows", count)
+
+    elif helper_func_name == "quiz_cleanup":
+        from lms_interface.quiz_cleanup import (
+            Tolerance,
+            collect_quiz_cleanup,
+            format_report,
+            write_findings_csv,
+        )
+
+        report = collect_quiz_cleanup(
+            canvas_course,
+            quiz_id=args.quiz_id,
+            assignment_id=None if args.quiz_id else args.assignment_id,
+            tol=Tolerance(rel_tol=args.rel_tol, unordered_lists=args.unordered_lists),
+        )
+        print(format_report(report, show_handled=args.show_handled))
+        if args.output:
+            rows = write_findings_csv(report, args.output)
+            log.info("Wrote %d finding rows to %s", rows, args.output)
 
     elif helper_func_name == "download_all_feedback":
         manifest = download_all_feedback(
