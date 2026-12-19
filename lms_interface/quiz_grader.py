@@ -267,6 +267,12 @@ class GradingSession:
                 return raw.upper()
 
     def run(self, slot: Optional[str] = None) -> None:
+        try:
+            self._run(slot)
+        except (KeyboardInterrupt, EOFError):
+            self.console.print("\nStopped. Every score entered so far is already saved in Canvas.")
+
+    def _run(self, slot: Optional[str]) -> None:
         if slot is not None:
             if slot.upper() not in self.queue:
                 self.console.print(f"{slot} has nothing to grade.")
@@ -282,7 +288,7 @@ class GradingSession:
         spec = item.spec
         title = f"{spec.slot} · {spec.name} · {_fmt_points(spec.points_possible)} pts"
         body = Text(html_to_text(spec.text) or "(no question text)")
-        self.console.print(Panel(body, title=title, title_align="left", border_style="cyan"))
+        self.console.print(Panel(body, title=Text(title), title_align="left", border_style="cyan"))
 
     def _show_item(self, slot: str, index: int) -> None:
         items = self.queue[slot]
@@ -300,7 +306,8 @@ class GradingSession:
             subtitle = f"scored {_fmt_points(item.scored)}" + (f": {item.comment}" if item.comment else "")
         elif item.expected_graded:
             subtitle = f"currently {_fmt_points(item.expected_points)}"
-        self.console.print(Panel(body, title=header, title_align="left", subtitle=subtitle,
+        self.console.print(Panel(body, title=Text(header), title_align="left",
+                                 subtitle=Text(subtitle) if subtitle else None,
                                  subtitle_align="left", border_style="green" if item.done else "white"))
         if self.speedgrader_url and (attachments or "[image" in answer_text):
             self.console.print(f"  SpeedGrader: {self.speedgrader_url(item)}", markup=False, highlight=False)

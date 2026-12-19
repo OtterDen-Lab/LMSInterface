@@ -233,3 +233,30 @@ def test_canvas_writer_payload_and_stale_check():
   ok, message = writer.save(item, 1.0, "")
   assert not ok and "changed in Canvas" in message
   assert len(calls) == 1
+
+
+def test_brackets_in_comments_and_names_are_shown_literally():
+  writer = RecordingWriter()
+  session, queue, out = session_for(["1 see [/] and arr[i]", "b", "q"], writer)
+  queue["Q1"][0].spec.name = "Bits [7:0]"
+  session.run("Q1")
+  text = out.getvalue()
+  assert "see [/] and arr[i]" in text and "Bits [7:0]" in text
+
+
+def test_ctrl_c_and_ctrl_d_exit_cleanly():
+  for error in (KeyboardInterrupt, EOFError):
+    writer = RecordingWriter()
+    inputs = iter(["2"])
+
+    def prompt(_):
+      try:
+        return next(inputs)
+      except StopIteration:
+        raise error
+
+    session, queue, out = session_for([], writer)
+    session.prompt = prompt
+    session.run("Q1")
+    assert writer.saves == [(1, 2.0, "")]
+    assert "already saved in Canvas" in out.getvalue()
