@@ -17,8 +17,9 @@ marked wrong against a small set of rules:
   manual grading.
 
 The rules are plain functions over strings so they can be tested without
-Canvas. ``collect_quiz_cleanup`` adds the Canvas data access; this first
-version only reports and never writes to Canvas.
+Canvas. ``collect_quiz_cleanup`` adds the Canvas data access and
+``plan_fixes``/``apply_fixes`` write the automatic (F, L, E) changes back as
+per-question scores. Review-only rules (U, Z) are never written.
 """
 
 from __future__ import annotations
@@ -445,6 +446,10 @@ class CleanupReport:
     students: list[tuple[str, int]]  # every examined submission, in order
     findings: list[QuestionFinding]
     unknown_question_ids: set[int] = dataclasses.field(default_factory=set)
+    # Canvas handles needed to write fixes; absent in offline reports.
+    quiz: Any = dataclasses.field(default=None, repr=False)
+    assignment: Any = dataclasses.field(default=None, repr=False)
+    catalog: Optional["QuestionCatalog"] = dataclasses.field(default=None, repr=False)
 
 
 class QuestionCatalog:
@@ -460,7 +465,7 @@ class QuestionCatalog:
         self.specs: dict[int, QuestionSpec] = {}
         self.slot_keys: dict[int, tuple] = {}
         self._group_points: dict[int, float] = {}
-        self._quiz_submission_ids: Optional[dict[int, int]] = None
+        self._quiz_submissions: Optional[dict[int, Any]] = None
         self._direct_ids: set[int] = set()
         self._add(quiz.get_questions())
         self._direct_ids = set(self.specs)
@@ -495,20 +500,20 @@ class QuestionCatalog:
             # else: an ungrouped question that only one submission knows about;
             # its column falls back to its position in the submission.
 
-    def _quiz_submission_id(self, user_id: int) -> Optional[int]:
-        if self._quiz_submission_ids is None:
-            self._quiz_submission_ids = {}
+    def quiz_submission(self, user_id: int) -> Any:
+        """The student's Classic Quiz submission object (None if not found)."""
+        if self._quiz_submissions is None:
+            self._quiz_submissions = {}
             for quiz_submission in self.quiz.get_submissions():
                 if getattr(quiz_submission, "user_id", None) is not None:
-                    self._quiz_submission_ids[int(quiz_submission.user_id)] = int(
-                        quiz_submission.id
-                    )
-        return self._quiz_submission_ids.get(user_id)
+                    self._quiz_submissions[int(quiz_submission.user_id)] = quiz_submission
+        return self._quiz_submissions.get(user_id)
 
     def ensure(self, user_id: int, attempt: Optional[int], question_ids: Iterable[int]) -> None:
         if all(qid in self.specs for qid in question_ids):
             return
-        quiz_submission_id = self._quiz_submission_id(user_id)
+        quiz_submission = self.quiz_submission(user_id)
+        quiz_submission_id = None if quiz_submission is None else int(quiz_submission.id)
         if quiz_submission_id is None:
             log.warning("No quiz submission found for user %s; bank questions skipped", user_id)
             return
@@ -602,7 +607,8 @@ def collect_quiz_cleanup(
     )
 
     # Pass 2: analyze.
-    report = CleanupReport(quiz_title=quiz.title, slots=slots, students=[], findings=[])
+    report = CleanupReport(quiz_title=quiz.title, slots=slots, students=[], findings=[],
+                           quiz=quiz, assignment=assignment, catalog=catalog)
     for label, user_id, chosen in chosen_attempts:
         report.students.append((label, user_id))
         for item in chosen["submission_data"]:
@@ -621,6 +627,144 @@ def collect_quiz_cleanup(
             len(report.unknown_question_ids), sorted(report.unknown_question_ids),
         )
     return report
+
+
+# --------------------------------------------------------------------------
+# Applying fixes
+# --------------------------------------------------------------------------
+
+
+@dataclasses.dataclass
+class QuestionFix:
+    finding: QuestionFinding
+    new_score: float
+
+    @property
+    def question_id(self) -> int:
+        return self.finding.question.question_id
+
+
+@dataclasses.dataclass
+class StudentFix:
+    student: str
+    user_id: int
+    attempt: Optional[int]
+    questions: list[QuestionFix]
+
+
+@dataclasses.dataclass
+class ApplyResult:
+    students_updated: int = 0
+    questions_updated: int = 0
+    skipped: list[str] = dataclasses.field(default_factory=list)
+    failed: list[str] = dataclasses.field(default_factory=list)
+
+
+def plan_fixes(report: CleanupReport) -> list[StudentFix]:
+    """Score changes from the automatic rules only (F, L, E).
+
+    Each question's new score is ``points_proposed``, which already applies
+    ``max(current, floor(points * correct / total))``. Questions whose only
+    matches are review rules (U, Z) are left alone.
+    """
+    by_student: dict[int, StudentFix] = {}
+    for finding in report.findings:
+        if "E" in finding.rules:
+            new_score = 0.0  # grade it so it leaves the needs-grading queue
+        elif finding.points_proposed > (finding.points_current or 0.0):
+            new_score = finding.points_proposed
+        else:
+            continue
+        fix = by_student.setdefault(
+            finding.user_id,
+            StudentFix(finding.student, finding.user_id, finding.attempt, []),
+        )
+        fix.questions.append(QuestionFix(finding, new_score))
+    return list(by_student.values())
+
+
+def format_plan(report: CleanupReport, fixes: list[StudentFix]) -> str:
+    if not fixes:
+        return "No automatic fixes to apply."
+    slot_order = {slot: i for i, slot in enumerate(report.slots)}
+    lines = ["Planned score changes (automatic rules F, L, E only):"]
+    for fix in fixes:
+        parts = []
+        for q in sorted(fix.questions, key=lambda q: slot_order.get(q.finding.question.slot, 0)):
+            rules = "".join(r for r in q.finding.rules if r in AUTO_RULES)
+            parts.append(
+                f"{q.finding.question.slot} {_fmt_points(q.finding.points_current)}"
+                f"->{_fmt_points(q.new_score)} ({rules})"
+            )
+        attempt = f" (attempt {fix.attempt})" if fix.attempt and fix.attempt > 1 else ""
+        lines.append(f"  {fix.student}{attempt}: " + ", ".join(parts))
+    total = sum(len(f.questions) for f in fixes)
+    lines.append(f"{total} question scores for {len(fixes)} students.")
+    return "\n".join(lines)
+
+
+def _current_points(assignment: Any, user_id: int, attempt: Optional[int]) -> Optional[dict[int, Any]]:
+    """Re-read a student's per-question points for one attempt."""
+    submission = assignment.get_submission(user_id, include=["submission_history"])
+    for history in getattr(submission, "submission_history", None) or []:
+        if history.get("attempt") == attempt and history.get("submission_data"):
+            return {int(item["question_id"]): item.get("points")
+                    for item in history["submission_data"]}
+    return None
+
+
+def _same_points(a: Any, b: Optional[float]) -> bool:
+    if a is None or b is None:
+        return a is None and b is None
+    return abs(float(a) - float(b)) < 1e-6
+
+
+def apply_fixes(report: CleanupReport, fixes: list[StudentFix]) -> ApplyResult:
+    """Write planned question scores to Canvas, one request per student.
+
+    Before writing, each student's points are re-read; questions whose score
+    changed since the report (e.g. a manual override in the meantime) are
+    skipped. Scores are absolute, so re-running after a partial failure is safe.
+    """
+    if report.assignment is None or report.catalog is None:
+        raise ValueError("Report has no Canvas handles; collect it with collect_quiz_cleanup")
+    result = ApplyResult()
+    for fix in fixes:
+        try:
+            quiz_submission = report.catalog.quiz_submission(fix.user_id)
+            if quiz_submission is None:
+                result.failed.append(f"{fix.student}: no quiz submission found")
+                continue
+            live = _current_points(report.assignment, fix.user_id, fix.attempt)
+            if live is None:
+                result.skipped.append(f"{fix.student}: attempt {fix.attempt} no longer found")
+                continue
+            questions = {}
+            for q in fix.questions:
+                if not _same_points(live.get(q.question_id), q.finding.points_current):
+                    result.skipped.append(
+                        f"{fix.student} {q.finding.question.slot}: score changed in Canvas "
+                        f"({_fmt_points(q.finding.points_current)} -> "
+                        f"{_fmt_points(live.get(q.question_id))}) since the report"
+                    )
+                    continue
+                questions[str(q.question_id)] = {"score": q.new_score}
+            if not questions:
+                continue
+            payload: dict[str, Any] = {"questions": questions}
+            if fix.attempt is not None:
+                payload["attempt"] = fix.attempt
+            updated = quiz_submission.update_score_and_comments(quiz_submissions=[payload])
+            result.students_updated += 1
+            result.questions_updated += len(questions)
+            log.info(
+                "%s: updated %d question(s); quiz score now %s",
+                fix.student, len(questions), getattr(updated, "score", "?"),
+            )
+        except Exception as exc:
+            log.error("%s: update failed: %s", fix.student, exc)
+            result.failed.append(f"{fix.student}: {exc}")
+    return result
 
 
 def _short(text: str, width: int = 24) -> str:

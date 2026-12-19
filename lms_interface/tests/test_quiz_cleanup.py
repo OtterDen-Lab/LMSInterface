@@ -323,3 +323,98 @@ def test_question_bank_draws_are_fetched_per_submission():
     {"quiz_submission_id": 501, "quiz_submission_attempt": 1},
     {"quiz_submission_id": 502, "quiz_submission_attempt": 1},
   ]
+
+
+# ---- applying fixes -----------------------------------------------------------
+
+
+def _apply_fixture(live_points_q10=1.0):
+  """Student 1: auto-fixable FIMB (1 -> 3), a U-only question, an empty essay."""
+  from lms_interface.quiz_cleanup import CleanupReport
+
+  fimb = question_spec_from_canvas(fimb_question(qid=10), slot="Q1")
+  units_only = question_spec_from_canvas(fimb_question(qid=11), slot="Q2")
+  essay = question_spec_from_canvas(
+    SimpleNamespace(id=20, question_type="essay_question", question_name="e",
+                    points_possible=2, answers=[]), slot="Q3")
+  findings = [
+    analyze_item(fimb, {"question_id": 10, "points": 1.0, "answer_for_a": "1.250001",
+                        "answer_for_b": "(1, 2)", "answer_for_c": "nope", "answer_for_d": "7"},
+                 student="Student 1", user_id=1, attempt=2),
+    analyze_item(units_only, {"question_id": 11, "points": 3.0, "answer_for_a": "1.25",
+                              "answer_for_b": "1,2", "answer_for_c": "128 bytes",
+                              "answer_for_d": "7"},
+                 student="Student 1", user_id=1, attempt=2),
+    analyze_item(essay, {"question_id": 20, "points": 0, "correct": "undefined", "text": ""},
+                 student="Student 1", user_id=1, attempt=2),
+  ]
+  live = [{"attempt": 2, "submission_data": [
+    {"question_id": 10, "points": live_points_q10},
+    {"question_id": 11, "points": 3.0},
+    {"question_id": 20, "points": 0},
+  ]}]
+  calls = []
+
+  class FakeQuizSubmission:
+    id = 501
+
+    def update_score_and_comments(self, **kwargs):
+      calls.append(kwargs)
+      return SimpleNamespace(score=42)
+
+  catalog = SimpleNamespace(quiz_submission=lambda uid: FakeQuizSubmission() if uid == 1 else None)
+  assignment = SimpleNamespace(
+    get_submission=lambda uid, **kw: SimpleNamespace(submission_history=live))
+  report = CleanupReport("Quiz", ["Q1", "Q2", "Q3"], [("Student 1", 1)], findings,
+                         assignment=assignment, catalog=catalog)
+  return report, calls
+
+
+def test_plan_fixes_auto_rules_only():
+  from lms_interface.quiz_cleanup import format_plan, plan_fixes
+
+  report, _ = _apply_fixture()
+  fixes = plan_fixes(report)
+  assert len(fixes) == 1
+  planned = {q.question_id: q.new_score for q in fixes[0].questions}
+  assert planned == {10: 3.0, 20: 0.0}  # Q2 is U-only: never written
+  text = format_plan(report, fixes)
+  assert "Student 1 (attempt 2): Q1 1->3 (FL), Q3 0->0 (E)" in text
+
+
+def test_apply_fixes_sends_one_update_per_student():
+  from lms_interface.quiz_cleanup import apply_fixes, plan_fixes
+
+  report, calls = _apply_fixture()
+  result = apply_fixes(report, plan_fixes(report))
+  assert calls == [{"quiz_submissions": [
+    {"attempt": 2, "questions": {"10": {"score": 3.0}, "20": {"score": 0.0}}}
+  ]}]
+  assert (result.students_updated, result.questions_updated) == (1, 2)
+  assert not result.skipped and not result.failed
+
+
+def test_apply_fixes_skips_scores_changed_since_report():
+  from lms_interface.quiz_cleanup import apply_fixes, plan_fixes
+
+  report, calls = _apply_fixture(live_points_q10=4.0)  # manual override in the meantime
+  result = apply_fixes(report, plan_fixes(report))
+  assert calls[0]["quiz_submissions"][0]["questions"] == {"20": {"score": 0.0}}
+  assert len(result.skipped) == 1 and "score changed in Canvas" in result.skipped[0]
+
+
+def test_apply_fixes_records_failures():
+  from lms_interface.quiz_cleanup import apply_fixes, plan_fixes
+
+  report, _ = _apply_fixture()
+
+  class Broken:
+    id = 501
+
+    def update_score_and_comments(self, **kwargs):
+      raise RuntimeError("boom")
+
+  report.catalog = SimpleNamespace(quiz_submission=lambda uid: Broken())
+  result = apply_fixes(report, plan_fixes(report))
+  assert result.students_updated == 0
+  assert result.failed == ["Student 1: boom"]

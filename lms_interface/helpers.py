@@ -1016,6 +1016,16 @@ def main():
         help="Accept list answers in any order (quiz-cleanup)",
     )
     parser.add_argument(
+        "--apply",
+        action="store_true",
+        help="Write automatic fixes (F, L, E) to Canvas after confirmation (quiz-cleanup)",
+    )
+    parser.add_argument(
+        "--yes",
+        action="store_true",
+        help="Skip the confirmation prompt (quiz-cleanup --apply)",
+    )
+    parser.add_argument(
         "--show-handled",
         action="store_true",
         help="Also show matches whose score is already at or above the fix (quiz-cleanup)",
@@ -1151,6 +1161,12 @@ def main():
         parser.error("--work-dir is only supported by peer-review workspace commands")
     if helper_func_name == "quiz_cleanup" and args.quiz_id is None and args.assignment_id is None:
         parser.error("--quiz-id or --assignment-id is required for 'quiz-cleanup'")
+    if (args.apply or args.yes) and helper_func_name != "quiz_cleanup":
+        parser.error("--apply and --yes are only supported by quiz-cleanup")
+    if args.yes and not args.apply:
+        parser.error("--yes requires --apply")
+    if args.apply and args.dry_run:
+        parser.error("--apply cannot be combined with --dry-run")
     if helper_func_name == "get_quiz_results" and args.quiz_id is None:
         parser.error("--quiz-id is required for 'get-quiz-results'")
     if helper_func_name == "peer_review_push" and args.dry_run and args.push:
@@ -1367,8 +1383,11 @@ def main():
     elif helper_func_name == "quiz_cleanup":
         from lms_interface.quiz_cleanup import (
             Tolerance,
+            apply_fixes,
             collect_quiz_cleanup,
+            format_plan,
             format_report,
+            plan_fixes,
             write_findings_csv,
         )
 
@@ -1382,6 +1401,29 @@ def main():
         if args.output:
             rows = write_findings_csv(report, args.output)
             log.info("Wrote %d finding rows to %s", rows, args.output)
+        if args.apply:
+            fixes = plan_fixes(report)
+            print()
+            print(format_plan(report, fixes))
+            if fixes:
+                target = "PROD" if args.prod else "dev"
+                answer = "y" if args.yes else input(
+                    f"Write these scores to Canvas ({target})? [y/N]: "
+                )
+                if answer.strip().casefold() not in {"y", "yes"}:
+                    print("Cancelled; nothing written.")
+                else:
+                    result = apply_fixes(report, fixes)
+                    print(
+                        f"Updated {result.questions_updated} question scores for "
+                        f"{result.students_updated} students."
+                    )
+                    for line in result.skipped:
+                        print(f"  skipped: {line}")
+                    for line in result.failed:
+                        print(f"  FAILED: {line}")
+                    if result.failed:
+                        sys.exit(1)
 
     elif helper_func_name == "download_all_feedback":
         manifest = download_all_feedback(
