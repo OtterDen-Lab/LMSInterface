@@ -910,6 +910,7 @@ def main():
         "peer-review-push": ("peer_review_push", False),
         "get-quiz-results": ("get_quiz_results", False),
         "quiz-cleanup": ("quiz_cleanup", False),
+        "quiz-grade": ("quiz_grade", False),
         "download-submissions": ("download_assignment_submissions", True),
         "download-all-feedback": ("download_all_feedback", True),
     }
@@ -1014,6 +1015,15 @@ def main():
         "--unordered-lists",
         action="store_true",
         help="Accept list answers in any order (quiz-cleanup)",
+    )
+    parser.add_argument(
+        "--question",
+        help="Question column to grade, e.g. Q21 (quiz-grade; default: pick from a list)",
+    )
+    parser.add_argument(
+        "--regrade",
+        action="store_true",
+        help="Include answers that are already graded (quiz-grade)",
     )
     parser.add_argument(
         "--apply",
@@ -1159,8 +1169,14 @@ def main():
         "peer_review_complete",
     }:
         parser.error("--work-dir is only supported by peer-review workspace commands")
-    if helper_func_name == "quiz_cleanup" and args.quiz_id is None and args.assignment_id is None:
-        parser.error("--quiz-id or --assignment-id is required for 'quiz-cleanup'")
+    if (
+        helper_func_name in {"quiz_cleanup", "quiz_grade"}
+        and args.quiz_id is None
+        and args.assignment_id is None
+    ):
+        parser.error(f"--quiz-id or --assignment-id is required for '{args.helper}'")
+    if (args.question or args.regrade) and helper_func_name != "quiz_grade":
+        parser.error("--question and --regrade are only supported by quiz-grade")
     if (args.apply or args.yes) and helper_func_name != "quiz_cleanup":
         parser.error("--apply and --yes are only supported by quiz-cleanup")
     if args.yes and not args.apply:
@@ -1424,6 +1440,34 @@ def main():
                         print(f"  FAILED: {line}")
                     if result.failed:
                         sys.exit(1)
+
+    elif helper_func_name == "quiz_grade":
+        from lms_interface.quiz_cleanup import load_quiz
+        from lms_interface.quiz_grader import (
+            CanvasGradeWriter,
+            GradingSession,
+            build_queue,
+        )
+
+        loaded = load_quiz(
+            canvas_course,
+            quiz_id=args.quiz_id,
+            assignment_id=None if args.quiz_id else args.assignment_id,
+        )
+        queue = build_queue(loaded, regrade=args.regrade)
+        base_url = canvas_course.canvas_interface.canvas_url.rstrip("/")
+
+        def speedgrader_url(item):
+            return (
+                f"{base_url}/courses/{args.course_id}/gradebook/speed_grader"
+                f"?assignment_id={loaded.assignment.id}&student_id={item.user_id}"
+            )
+
+        print(f"Grading {loaded.quiz.title} ({'PROD' if args.prod else 'dev'}); "
+              "scores are saved to Canvas as you enter them.")
+        GradingSession(
+            queue, CanvasGradeWriter(loaded), speedgrader_url=speedgrader_url
+        ).run(args.question)
 
     elif helper_func_name == "download_all_feedback":
         manifest = download_all_feedback(

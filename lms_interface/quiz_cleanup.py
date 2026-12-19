@@ -269,6 +269,7 @@ class QuestionSpec:
     points_possible: float
     accepted: dict[str, list[str]]  # blank id ("" for short answer) -> answer texts
     accepted_ids: dict[str, set[int]]
+    text: str = ""  # question body (HTML)
 
 
 @dataclasses.dataclass
@@ -313,6 +314,11 @@ def _value(obj: Any, key: str, default: Any = None) -> Any:
     return getattr(obj, key, default)
 
 
+def answer_is_graded(item: dict[str, Any]) -> bool:
+    """Canvas marks manually graded questions "undefined" until someone grades them."""
+    return item.get("correct") not in (None, "undefined")
+
+
 def _strip_html(text: Any) -> str:
     return html.unescape(re.sub(r"<[^>]*>", " ", str(text or ""))).strip()
 
@@ -345,6 +351,7 @@ def question_spec_from_canvas(
         points_possible=float(points_possible),
         accepted=accepted,
         accepted_ids=accepted_ids,
+        text=str(_value(question, "question_text", "") or ""),
     )
 
 
@@ -376,7 +383,7 @@ def analyze_item(
                 points_current=current)
 
     if spec.question_type in MANUAL_QUESTION_TYPES:
-        graded = item.get("correct") not in (None, "undefined")
+        graded = answer_is_graded(item)
         empty = not _strip_html(item.get("text")) and not item.get("attachment_ids")
         if empty and not graded:
             return QuestionFinding(**base, points_proposed=0.0, points_if_reviewed=0.0,
@@ -562,14 +569,23 @@ def _assign_slots(
     return list(labels.values())
 
 
-def collect_quiz_cleanup(
+@dataclasses.dataclass
+class LoadedQuiz:
+    """A Classic Quiz with each student's counted attempt and every question they saw."""
+
+    quiz: Any
+    assignment: Any
+    catalog: QuestionCatalog
+    slots: list[str]
+    attempts: list[tuple[str, int, dict[str, Any]]]  # (label, user_id, history entry)
+
+
+def load_quiz(
     canvas_course: Any,
     *,
     quiz_id: Optional[int] = None,
     assignment_id: Optional[int] = None,
-    tol: Tolerance = Tolerance(),
-) -> CleanupReport:
-    """Read a Classic Quiz's submissions and find answers worth re-scoring."""
+) -> LoadedQuiz:
     course = canvas_course.course
     if quiz_id is None:
         if assignment_id is None:
@@ -605,11 +621,23 @@ def collect_quiz_cleanup(
     log.info(
         "Quiz %r: %d distinct questions in %d columns", quiz.title, len(catalog.specs), len(slots)
     )
+    return LoadedQuiz(quiz, assignment, catalog, slots, chosen_attempts)
 
-    # Pass 2: analyze.
-    report = CleanupReport(quiz_title=quiz.title, slots=slots, students=[], findings=[],
-                           quiz=quiz, assignment=assignment, catalog=catalog)
-    for label, user_id, chosen in chosen_attempts:
+
+def collect_quiz_cleanup(
+    canvas_course: Any,
+    *,
+    quiz_id: Optional[int] = None,
+    assignment_id: Optional[int] = None,
+    tol: Tolerance = Tolerance(),
+) -> CleanupReport:
+    """Read a Classic Quiz's submissions and find answers worth re-scoring."""
+    loaded = load_quiz(canvas_course, quiz_id=quiz_id, assignment_id=assignment_id)
+    catalog = loaded.catalog
+    report = CleanupReport(quiz_title=loaded.quiz.title, slots=loaded.slots, students=[],
+                           findings=[], quiz=loaded.quiz, assignment=loaded.assignment,
+                           catalog=catalog)
+    for label, user_id, chosen in loaded.attempts:
         report.students.append((label, user_id))
         for item in chosen["submission_data"]:
             question_id = int(item.get("question_id"))
@@ -703,14 +731,22 @@ def format_plan(report: CleanupReport, fixes: list[StudentFix]) -> str:
     return "\n".join(lines)
 
 
-def _current_points(assignment: Any, user_id: int, attempt: Optional[int]) -> Optional[dict[int, Any]]:
-    """Re-read a student's per-question points for one attempt."""
+def current_answers(
+    assignment: Any, user_id: int, attempt: Optional[int]
+) -> Optional[dict[int, dict[str, Any]]]:
+    """Re-read a student's answers (with points) for one attempt."""
     submission = assignment.get_submission(user_id, include=["submission_history"])
     for history in getattr(submission, "submission_history", None) or []:
         if history.get("attempt") == attempt and history.get("submission_data"):
-            return {int(item["question_id"]): item.get("points")
-                    for item in history["submission_data"]}
+            return {int(item["question_id"]): item for item in history["submission_data"]}
     return None
+
+
+def _current_points(assignment: Any, user_id: int, attempt: Optional[int]) -> Optional[dict[int, Any]]:
+    answers = current_answers(assignment, user_id, attempt)
+    if answers is None:
+        return None
+    return {question_id: item.get("points") for question_id, item in answers.items()}
 
 
 def _same_points(a: Any, b: Optional[float]) -> bool:
