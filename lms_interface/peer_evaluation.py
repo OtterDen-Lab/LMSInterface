@@ -513,9 +513,11 @@ def preview(plan, console=None):
             )
             or "—",
         ]
-        table.add_row(
-            *(Text(cell) for cell in cells), style="yellow" if notes else None
-        )
+        peer_average = row.get("peer_average")
+        style = "yellow" if notes else None
+        if peer_average is not None and peer_average < 3:
+            style = "bold red"
+        table.add_row(*(Text(cell) for cell in cells), style=style)
     console.print(table)
     comments = list(
         dict.fromkeys(row["comment"] for row in plan["rows"] if row["comment"])
