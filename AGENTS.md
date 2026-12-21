@@ -1,7 +1,7 @@
 # Repository Guidelines
 
 ## Project Structure & Module Organization
-`lms_interface/` contains the library code. Key modules include `canvas_interface.py` (Canvas API integration), `backends.py`/`interfaces.py` (backend abstraction), `privacy.py` (FERPA-friendly redaction), and `helpers.py` (CLI helpers such as `cleanup-missing`).
+`lms_interface/` contains the library code. Key modules include `canvas_interface.py` (Canvas API integration), `backends.py`/`interfaces.py` (backend abstraction), `privacy.py` (FERPA-friendly redaction), and task modules (`cleanup.py`, `downloads.py`, `quiz_*.py`, `peer_review.py`, `peer_evaluation.py`, `course_plan.py`). The `lms-interface-helper` CLI lives in `cli/`, one module per command group (`course`, `cleanup`, `download`, `quiz`, `peer-review`, `peer-eval`); shared flag conventions (`--course-id`/`--prod`, preview-by-default with `--apply`/`--yes`) are in `cli/_common.py`. `helpers.py` is a deprecated re-export shim.
 
 Tests live in `lms_interface/tests/` and mirror module behavior (`test_canvas_interface.py`, `test_helpers.py`, `test_privacy.py`). Keep new tests in this directory so vendoring stays clean.
 

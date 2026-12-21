@@ -7,6 +7,7 @@ import io
 import logging
 import re
 import time
+from pathlib import Path
 from typing import Any
 
 import requests
@@ -102,3 +103,26 @@ def download_quiz_report_csv(canvas_course: Any, report: Any) -> str:
     except requests.RequestException as exc:
         raise ValueError(f"Could not download the generated quiz report: {exc}") from exc
     return response.content.decode("utf-8-sig")
+
+
+def get_quiz_results(
+    canvas_course: Any,
+    quiz_id: int,
+    output_path: Path | None = None,
+) -> int:
+    """Generate, download, and print/save a normalized student-analysis report.
+
+    Returns the number of response rows.
+    """
+    quiz = canvas_course.course.get_quiz(quiz_id)
+    report = quiz.create_report("student_analysis")
+    report = wait_for_quiz_report(quiz, report)
+    csv_text = download_quiz_report_csv(canvas_course, report)
+    normalized_csv = convert_likert_values(csv_text, quiz_likert_values(quiz))
+
+    if output_path is None:
+        print(normalized_csv, end="")
+    else:
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_text(normalized_csv)
+    return sum(1 for _ in csv.DictReader(io.StringIO(normalized_csv)))

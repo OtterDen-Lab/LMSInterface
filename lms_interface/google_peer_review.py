@@ -121,8 +121,34 @@ def create_forms(
         detail = forms.forms().get(formId=form["formId"]).execute()
         question_ids = [item["questionItem"]["question"]["questionId"] for item in detail.get("items", [])]
         entries.append({"pdf_id": review["pdf_id"], "form_id": form["formId"], "responder_uri": detail.get("responderUri"), "questions": dict(zip(rubric_ids, question_ids, strict=True)), "likert_labels": {str(labels.get(str(i), labels.get(i))): str(i) for i in range(1, 5)}})
-    manifest.write_text(json.dumps({"folder": folder, "forms": entries}, indent=2), encoding="utf-8")
+    manifest.write_text(
+        json.dumps(
+            {
+                "folder": folder,
+                "forms": entries,
+                # Paths only (never credential contents) so later steps can reuse them.
+                "google_auth": {
+                    "client_secret": str(Path(client_secret).expanduser().resolve()),
+                    "token_path": str(Path(token_path).expanduser().resolve()),
+                },
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
     return manifest
+
+
+FORMS_MANIFEST = "google-peer-review-forms.json"
+DEFAULT_TOKEN_PATH = Path.home() / ".tokens" / "lms-interface-google-token.json"
+
+
+def saved_google_auth(work_dir: Path) -> dict[str, str]:
+    """Return credential paths remembered by a workspace's forms manifest."""
+    manifest = work_dir / FORMS_MANIFEST
+    if not manifest.is_file():
+        return {}
+    return json.loads(manifest.read_text()).get("google_auth") or {}
 
 
 def import_forms(work_dir: Path, client_secret: Path, token_path: Path, port: int = 8765) -> int:

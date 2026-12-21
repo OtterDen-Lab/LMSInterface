@@ -24,7 +24,7 @@ dependencies = [
 ]
 
 [project.scripts]
-lms-interface-helper = "lms_interface.helpers:main"
+lms-interface-helper = "lms_interface.cli:main"
 
 [project.optional-dependencies]
 dev = [

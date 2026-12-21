@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import argparse
 import csv
 import difflib
 import hashlib
@@ -10,6 +9,7 @@ import io
 import json
 import math
 import re
+import sys
 from collections import defaultdict
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -641,14 +641,14 @@ def save_preview(plan, work_dir):
         )
 
 
-def publish(plan, course, work_dir, confirm=None):
+def publish(plan, course, work_dir, confirm=None, apply=True):
     if confirm is None:
         confirm = input
     if plan["errors"] or plan["suggestions"]:
         preview(plan)
         raise ValueError(
-            "Resolve the blockers shown above, then rerun without --push to rebuild "
-            "the preview using --names-file. Review the new preview before --push. "
+            "Resolve the blockers shown above, then rerun `peer-eval preview` to "
+            "rebuild using --names-file. Review the new preview before pushing. "
             "Publishing uses the saved plan; it does not re-read name mappings."
         )
     assignment = course.get_assignment(plan["assignment_id"]).assignment
@@ -682,6 +682,9 @@ def publish(plan, course, work_dir, confirm=None):
     if not submissions:
         print("No remaining grades to publish")
         return
+    if not apply:
+        print("Preview only; nothing written. Rerun with --apply to publish.")
+        return
     if confirm(
         "Replace the displayed Canvas grades and add comments? [y/N]: "
     ).strip().casefold() not in {"y", "yes", "push"}:
@@ -703,48 +706,15 @@ def publish(plan, course, work_dir, confirm=None):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--course-id", required=True, type=int)
-    parser.add_argument("--assignment-id", required=True, type=int)
-    parser.add_argument("--work-dir", required=True, type=Path)
-    parser.add_argument("--class-name")
-    parser.add_argument("--project-name")
-    parser.add_argument("--names-file", type=Path)
-    source = parser.add_mutually_exclusive_group()
-    source.add_argument("--sheet-url", default=DEFAULT_SHEET)
-    source.add_argument("--input-csv", type=Path)
-    parser.add_argument("--weeks-back", type=float)
-    parser.add_argument("--start-date")
-    parser.add_argument("--end-date")
-    parser.add_argument(
-        "--timezone", help="IANA timezone; CSV default: America/Los_Angeles"
-    )
-    parser.add_argument("--google-client-secret", type=Path)
-    parser.add_argument(
-        "--google-token-path",
-        type=Path,
-        help="Saved login token (remembered in this workspace)",
-    )
-    parser.add_argument("--google-oauth-port", type=int, default=8765)
-    parser.add_argument("--prod", action="store_true")
-    parser.add_argument(
-        "--push",
-        action="store_true",
-        help="Publish the existing saved preview after confirmation",
-    )
-    parser.add_argument("--dry-run", action="store_true")
-    args = parser.parse_args(argv)
-    try:
-        run(args)
-    except (ValueError, OSError, ZoneInfoNotFoundError) as exc:
-        parser.error(str(exc))
+    """Deprecated entry point; use ``lms-interface-helper peer-eval``."""
+    from lms_interface.cli import main as cli_main
+
+    return cli_main(["peer-eval", *(argv if argv is not None else sys.argv[1:])])
 
 
 def run(args):
     from lms_interface.canvas_interface import CanvasInterface
 
-    if args.push and args.dry_run:
-        raise ValueError("--push and --dry-run cannot be combined")
     interface = CanvasInterface(prod=args.prod, privacy_mode="none")
     course = interface.get_course(args.course_id)
     plan_path = args.work_dir / "plan.json"
@@ -782,7 +752,13 @@ def run(args):
             api_url,
         ):
             plan = retarget_plan(plan, args, course, api_url)
-        publish(plan, course, args.work_dir)
+        publish(
+            plan,
+            course,
+            args.work_dir,
+            confirm=(lambda _prompt: "y") if args.yes else None,
+            apply=args.apply,
+        )
         return
     if not args.class_name:
         raise ValueError("--class-name is required when creating a preview")
@@ -888,7 +864,7 @@ def run(args):
     save_preview(plan, args.work_dir)
     preview(plan)
     print(
-        f"Saved preview to {plan_path}. Use --push with the same destination and workspace to publish."
+        f"Saved preview to {plan_path}. Run `peer-eval push` with the same destination and workspace to publish."
     )
 
 

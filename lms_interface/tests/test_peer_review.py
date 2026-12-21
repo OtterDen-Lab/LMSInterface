@@ -694,11 +694,18 @@ paper-b,2,
     participation_assignment = Mock()
     paper_submission = Mock()
     participation_submission = Mock()
-    paper_assignment.get_submission.return_value = paper_submission
-    participation_assignment.get_submission.return_value = participation_submission
+    # Bulk-listed submissions: one shared mock per assignment covering every user.
+    paper_assignment.get_submissions.side_effect = lambda: [
+        SimpleNamespace(user_id=uid, edit=paper_submission.edit) for uid in (10, 11, 20, 21)
+    ]
+    participation_assignment.get_submissions.side_effect = lambda: [
+        SimpleNamespace(user_id=uid, edit=participation_submission.edit)
+        for uid in (10, 11, 20, 21)
+    ]
     course.course.get_assignment.side_effect = [paper_assignment, participation_assignment]
     pushed = push_peer_review_workspace(course, work_dir, push=True)
     assert pushed["written"] == 4
+    paper_assignment.get_submission.assert_not_called()
     assert paper_submission.edit.call_count == 2
     assert participation_submission.edit.call_count == 2
     _, kwargs = paper_submission.edit.call_args_list[0]

@@ -25,9 +25,42 @@ pytest
 
 Tests live in `lms_interface/tests/` so they vendor cleanly.
 
+## Helper Commands
+
+`lms-interface-helper` groups commands by task. Every command has `--help`.
+
+| Group | Action | Writes to Canvas? |
+|---|---|---|
+| `course` | `plan` — build calendar files; optionally publish schedule/modules/quizzes | with `--apply` |
+| | `delete-empty-folders` | with `--apply` |
+| `cleanup` | `missing` — set late-policy status from due dates | with `--apply` |
+| | `deprecate` — rename "(deprecated)" and close an assignment | with `--apply` |
+| `download` | `submissions` — latest submission attachments | no |
+| | `feedback` — comments + comment attachments → `feedback.csv` | no |
+| `quiz` | `results` — student-analysis CSV | no |
+| | `check` — find near-miss answers; `--apply` raises those scores | with `--apply` |
+| | `grade` — interactive per-question hand grading | yes (as you grade) |
+| `peer-review` | `create`, `export`, `start`, `finalize`, `push` | `create`/`push` with `--apply` |
+| `peer-eval` | `preview`, `push` | `push` with `--apply` |
+
+Conventions shared by every command:
+
+- `--course-id` and `--prod` pick the Canvas destination each run (default: dev).
+  Workspaces never record dev vs. prod, so a run rehearsed on dev can be repeated
+  against production by adding `--prod`.
+- Commands that write to Canvas only preview unless given `--apply`, which then
+  asks for confirmation; `--yes` skips the prompt.
+- `--output` is a single file, `--output-dir` a directory of generated files, and
+  `--work-dir` a stateful workspace reused across steps.
+- Quiz commands accept either `--quiz-id` or the backing `--assignment-id`.
+
+The pre-0.12 command names (`cleanup-missing`, `peer-review-setup`, …) still work
+for one release, printing their replacement. `closed`, `unsubmitted`, `missing`,
+and `ungraded` were removed; use `cleanup missing`.
+
 ## Cleanup Missing Helper
 
-Use `cleanup-missing` to normalize Canvas late-policy status for unsubmitted work:
+Use `cleanup missing` to normalize Canvas late-policy status for unsubmitted work:
 
 - Past due: set to `missing`
 - Future due: set to `none`
@@ -39,31 +72,30 @@ When run in an interactive terminal, the helper now shows a live progress view
 with the current assignment and a running results table. Use `--plain-output` if
 you want the older plain text behavior.
 
-Run via module:
+Preview, then apply:
 
 ```bash
-python -m lms_interface.helpers cleanup-missing --course-id <COURSE_ID> --dry-run
+lms-interface-helper cleanup missing --course-id <COURSE_ID>
+lms-interface-helper cleanup missing --course-id <COURSE_ID> --apply
 ```
 
-Or via script entry point:
-
-```bash
-lms-interface-helper cleanup-missing --course-id <COURSE_ID> --dry-run
-```
+Each assignment's submissions are fetched with one paginated request, rather
+than one request per student.
 
 Useful flags:
 
 - `--assignment-id <ID>`: scope to one assignment
-- `--clear-placeholder-grade`: clear stale placeholder grades
+- `--clear-placeholder-grades`: clear stale placeholder grades
+- `--limit N`: only the first N students (trial runs)
 - `--include-unpublished`: include unpublished assignments
 - `--debug`: verbose per-student logs
 
 Recommended rollout:
 
-1. Run `--dry-run` on one assignment.
-2. Run live on one assignment and verify in Canvas UI.
-3. Run course-wide with `--dry-run`.
-4. Run course-wide live.
+1. Preview one assignment (`--assignment-id`).
+2. Add `--apply` for that assignment and verify in the Canvas UI.
+3. Preview course-wide.
+4. Run course-wide with `--apply`.
 
 ## Manual Grade Test Harness
 
@@ -101,21 +133,23 @@ optionally publish it to Canvas as a page.
 Dry-run / local generation only:
 
 ```bash
-lms-interface-helper plan-course --yaml-path course_plans/cst334_compact.yaml --output-dir build/cst334
+lms-interface-helper course plan --plan course_plans/cst334_compact.yaml --output-dir build/cst334
 ```
 
-Publish to Canvas:
+Preview Canvas publishing (adding `--course-id` enables it), then publish:
 
 ```bash
-lms-interface-helper plan-course --yaml-path course_plans/cst334_compact.yaml --course-id <COURSE_ID> --publish
+lms-interface-helper course plan --plan course_plans/cst334_compact.yaml --course-id <COURSE_ID>
+lms-interface-helper course plan --plan course_plans/cst334_compact.yaml --course-id <COURSE_ID> --apply
 ```
 
 Useful flags:
 
-- `--dry-run`: show Canvas actions without writing when `--publish` is used
 - `--page-title`: override published page title
 - `--module-name`: module to place schedule page link in (default: `Course Schedule`)
-- `--publish-weekly-slides`: create/reuse `Week XX` modules and add slide URL links
+- `--weekly-slides`: create/reuse `Week XX` modules and add slide URL links
+- `--attendance`: create/update attendance check-in quizzes
+- `--assignments`: create/update generated assignments
 - `--weekly-module-template`: override week module naming (default from plan: `Week {week_number}`)
 
 Plan hint:
@@ -258,11 +292,11 @@ Create one restricted Canvas graded survey per PDF, with a shared YAML rubric an
 randomized student assignments:
 
 ```bash
-lms-interface-helper peer-review --course-id <COURSE_ID> \
-  --yaml-path example_files/peer-review-questions.yaml --dry-run
+lms-interface-helper peer-review create --course-id <COURSE_ID> \
+  --rubric example_files/peer-review-questions.yaml
 ```
 
-Remove `--dry-run` to create the surveys. The beta deliberately creates a new
+Add `--apply` to create the surveys. The beta deliberately creates a new
 batch on every live run. The YAML requires `unlock_at`, `due_at`, and `lock_at`;
 `points_possible` defaults to 1, `published` defaults to `false`, and
 `reviews_per_student` is a per-reviewer cap (default 3). Each PDF receives at least
@@ -273,8 +307,8 @@ PDF when possible. Configure `min_reviews_per_submission` and
 For submitted reports, use the source assignment instead of the `pdfs` list:
 
 ```bash
-lms-interface-helper peer-review --course-id <COURSE_ID> \
-  --source-assignment-id <ASSIGNMENT_ID> --yaml-path peer-review.yaml
+lms-interface-helper peer-review create --course-id <COURSE_ID> \
+  --source-assignment-id <ASSIGNMENT_ID> --rubric peer-review.yaml
 ```
 
 The helper takes the first PDF attachment from each source submission and never
@@ -292,10 +326,10 @@ assignment ID from the peer-review batch. The helper derives its assignment
 group, so instructors do not need to find a Canvas assignment-group ID:
 
 ```bash
-lms-interface-helper peer-review-summary --course-id <COURSE_ID> \
+lms-interface-helper peer-review export --course-id <COURSE_ID> \
   --quiz-id <PEER_REVIEW_QUIZ_ID> \
   --source-assignment-id <ORIGINAL_PDF_ASSIGNMENT_ID> \
-  --yaml-path peer-review.yaml \
+  --rubric peer-review.yaml \
   --output peer-review-results.csv
 ```
 
@@ -308,8 +342,34 @@ unknown assignment ID as a Classic Quiz ID. You can instead select a batch with
 `--assignment-group-name`; if multiple groups match, the helper prints every
 matching group and assignment so the next run can use an unambiguous assignment
 ID or `--assignment-group-id`. Supply the same peer-review YAML with
-`--yaml-path` to give the result columns their stable rubric question IDs instead
+`--rubric` to give the result columns their stable rubric question IDs instead
 of Canvas's localized question labels.
+
+### Calibrated grading workspace
+
+Grading a peer-review batch runs through a workspace directory:
+
+```bash
+# 1. Export responses, sample PDFs for instructor calibration, write professor-review.csv.
+#    Add --google-forms (with --google-client-secret) to score the sample in Google Forms.
+lms-interface-helper peer-review start --course-id <COURSE_ID> --quiz-id <QUIZ_ID> \
+  --source-assignment-id <PDF_ASSIGNMENT_ID> --rubric peer-review.yaml --work-dir ./pr-pa3
+
+# 2. Import any Google Forms responses, then compute grades/feedback locally.
+lms-interface-helper peer-review finalize --work-dir ./pr-pa3
+
+# 3. Preview, then write paper grades + feedback and participation grades.
+lms-interface-helper peer-review push --course-id <COURSE_ID> --work-dir ./pr-pa3
+lms-interface-helper peer-review push --course-id <COURSE_ID> --work-dir ./pr-pa3 --apply
+```
+
+`start --google-forms` reuses an existing workspace, so forms can be added later.
+The Google credential paths are remembered in the workspace, so `finalize` needs
+no Google flags. Set `canvas_push.peer_review_participation_assignment_id` in
+`peer-review-workspace.yaml` (or pass `--participation-assignment-id` to `push`).
+Use `push --grades-only` to fix grades without re-posting feedback comments. To
+rehearse on dev and then go to production, run `push` again with `--prod` and the
+production `--course-id`; the workspace does not record the environment.
 
 ## Peer evaluation grades from Google Sheets
 
@@ -319,7 +379,7 @@ General Peer Review response spreadsheet, worksheet `1463460555`. It reads the
 last **three weeks** and requires the form's class label:
 
 ```bash
-lms-interface-helper peer-eval --course-id 123 --assignment-id 456 \
+lms-interface-helper peer-eval preview --course-id 123 --assignment-id 456 \
   --class-name 'CST334 (online)' --work-dir ./peer-eval-pa3 \
   --google-client-secret /path/to/google-oauth-client.json
 ```
@@ -350,7 +410,7 @@ Options:
 The preview writes `scores.csv`, `plan.json`, the response snapshot, and
 `names.yaml` inside the workspace. These contain student information;
 workspaces include a `.gitignore` excluding their contents. No Canvas changes
-occur during preview creation, including when `--dry-run` is supplied.
+occur during preview creation.
 The terminal preview uses a Rich table with student names, proposed and current
 grades, review counts, peer averages, submission status, and grading notes.
 Teammate comments appear as bullets in a column capped at 40 characters wide,
@@ -419,8 +479,8 @@ the old positional `--old-online` CSV layout is not supported.
 After reviewing the preview, publish that saved plan:
 
 ```bash
-lms-interface-helper peer-eval --course-id 123 --assignment-id 456 \
-  --work-dir ./peer-eval-pa3 --push
+lms-interface-helper peer-eval push --course-id 123 --assignment-id 456 \
+  --work-dir ./peer-eval-pa3 --apply
 ```
 
 The helper rechecks the roster, assignment points, and existing grades, displays
@@ -430,7 +490,7 @@ lowering a previous grade. Missing-evaluation comments are native Canvas text
 comments; existing comments remain. The implementation uses the
 [Canvas submission update API](https://developerdocs.instructure.com/services/canvas/resources/submissions).
 
-If you add `--prod --push` to a workspace previewed against DEV, the helper
+If you run `push --prod` on a workspace previewed against DEV, the helper
 rebuilds the plan using the saved response snapshot, time window, and edited
 `names.yaml`, checking all names against the production roster. It uses production
 student IDs, assignment points, and current grades and shows the updated preview
@@ -443,7 +503,7 @@ a destination with upload history resumes its saved plan for the same responses.
 Unresolved names, invalid data, empty selections, and mixed projects block
 publishing. The push command uses the saved snapshot rather than downloading
 fresh responses. After publishing begins, use a new workspace for a fresh preview.
-Retry `--push` in the same workspace to skip successfully completed students. If
+Retry `push --apply` in the same workspace to skip successfully completed students. If
 an API write fails with an uncertain outcome, publishing stops: inspect Canvas
 before retrying. In the destination's `publish-state-<id>.json`, mark that student's entry `done` if the
 intended grade and comment were applied, or remove the entry only after verifying

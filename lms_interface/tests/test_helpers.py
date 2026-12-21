@@ -12,11 +12,11 @@ from lms_interface.cleanup_missing_ui import (
   AssignmentCleanupSummary,
   CleanupMissingReporter,
 )
-from lms_interface.helpers import (
-  _parse_canvas_datetime,
-  cleanup_missing_by_due_date,
-  download_assignment_submissions,
-  get_quiz_results,
+from lms_interface.cleanup import _parse_canvas_datetime, cleanup_missing_by_due_date
+from lms_interface.downloads import download_assignment_submissions
+from lms_interface.quiz_reports import get_quiz_results
+from lms_interface.helpers import (  # legacy import path still works
+  cleanup_missing_by_due_date as _legacy_cleanup,
 )
 
 
@@ -85,7 +85,13 @@ class FakeAssignment:
     self._submissions_by_user = submissions_by_user
 
   def get_submission(self, user_id: int) -> FakeSubmission:
-    return self._submissions_by_user[user_id]
+    raise AssertionError("cleanup should list submissions in bulk")
+
+  def get_submissions(self, **kwargs) -> list[FakeSubmission]:
+    self.list_calls = getattr(self, "list_calls", 0) + 1
+    for user_id, submission in self._submissions_by_user.items():
+      submission.user_id = user_id
+    return list(self._submissions_by_user.values())
 
 
 class FakeCourse:
@@ -136,7 +142,7 @@ def test_download_assignment_submissions_uses_canvas_token_and_latest_attempt(
     requested.append((url, kwargs))
     return FakeDownloadResponse([b"print(", b"'ok')"])
 
-  monkeypatch.setattr("lms_interface.helpers.requests.get", fake_get)
+  monkeypatch.setattr("lms_interface.downloads.requests.get", fake_get)
 
   stats = download_assignment_submissions(course, 42, tmp_path)
 
@@ -180,7 +186,7 @@ def test_download_assignment_submissions_reports_http_failure(tmp_path: Path, mo
     error.response = response
     raise error
 
-  monkeypatch.setattr("lms_interface.helpers.requests.get", fake_get)
+  monkeypatch.setattr("lms_interface.downloads.requests.get", fake_get)
 
   stats = download_assignment_submissions(course, 42, tmp_path)
 

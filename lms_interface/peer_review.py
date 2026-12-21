@@ -13,7 +13,7 @@ import re
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import requests
 import yaml
@@ -1364,19 +1364,35 @@ def push_peer_review_workspace(
     participation_assignment = canvas_course.course.get_assignment(
         int(participation_assignment_id)
     )
+    # One paginated read per assignment rather than one GET per student.
+    paper_submissions = _submissions_by_user(paper_assignment)
+    participation_submissions = _submissions_by_user(participation_assignment)
     for user_id, score, feedback in planned_papers:
         payload: dict[str, Any] = {"posted_grade": f"{score:g}%"}
         kwargs: dict[str, Any] = {"submission": payload}
         if include_comments:
             kwargs["comment"] = {"text_comment": feedback}
-        paper_assignment.get_submission(user_id).edit(**kwargs)
+        _submission_for(paper_submissions, paper_assignment, user_id).edit(**kwargs)
         result["written"] += 1
     for user_id, score in planned_participation:
-        participation_assignment.get_submission(user_id).edit(
-            submission={"posted_grade": f"{score:g}%"}
-        )
+        _submission_for(
+            participation_submissions, participation_assignment, user_id
+        ).edit(submission={"posted_grade": f"{score:g}%"})
         result["written"] += 1
     return result
+
+
+def _submissions_by_user(assignment: Any) -> dict[int, Any]:
+    return {int(s.user_id): s for s in assignment.get_submissions()}
+
+
+def _submission_for(submissions: dict[int, Any], assignment: Any, user_id: int) -> Any:
+    submission = submissions.get(int(user_id))
+    if submission is None:
+        raise PeerReviewSummaryError(
+            f"Assignment {assignment.id} has no submission record for user {user_id}."
+        )
+    return submission
 
 
 def _upload_course_pdf(canvas_course: CanvasCourse, document: ReviewDocument) -> int:
@@ -1434,8 +1450,13 @@ def create_peer_reviews(
     source_assignment_id: int | None = None,
     seed: int = 0,
     dry_run: bool = False,
+    confirm: Callable[[PeerReviewPlan], bool] | None = None,
 ) -> PeerReviewPlan:
-    """Validate and create one restricted graded survey for each review PDF."""
+    """Validate and create one restricted graded survey for each review PDF.
+
+    ``confirm`` is called with the plan after it is logged; returning False
+    stops before any Canvas writes.
+    """
     config = load_peer_review_config(config_path)
     if source_assignment_id is None:
         documents = load_local_documents(config_path, config)
@@ -1467,7 +1488,7 @@ def create_peer_reviews(
         warnings=[*source_warnings, *allocation_warnings],
     )
     _log_plan(plan, dry_run=dry_run)
-    if dry_run:
+    if dry_run or (confirm is not None and not confirm(plan)):
         return plan
 
     log.warning("Creating a new peer-review batch; rerunning this command creates duplicates.")

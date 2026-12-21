@@ -233,7 +233,7 @@ def test_csv_preview_and_saved_publish_use_same_snapshot(tmp_path, monkeypatch):
     import json
 
     from lms_interface import canvas_interface
-    from lms_interface.peer_evaluation import main
+    from lms_interface.cli import main as cli
 
     course, submission = fake_course()
     course.get_students.return_value = [SimpleNamespace(**s) for s in ROSTER]
@@ -257,8 +257,8 @@ def test_csv_preview_and_saved_publish_use_same_snapshot(tmp_path, monkeypatch):
         "--work-dir",
         str(work),
     ]
-    main(
-        destination
+    cli(
+        ["peer-eval", "preview", *destination]
         + [
             "--input-csv",
             str(source),
@@ -279,8 +279,8 @@ def test_csv_preview_and_saved_publish_use_same_snapshot(tmp_path, monkeypatch):
     assert (work / "responses.csv").read_text() == source.read_text()
     submission.edit.assert_not_called()
     # A subsequent preview remembers both credential paths without extra flags.
-    main(
-        destination
+    cli(
+        ["peer-eval", "preview", *destination]
         + [
             "--input-csv",
             str(source),
@@ -299,10 +299,12 @@ def test_csv_preview_and_saved_publish_use_same_snapshot(tmp_path, monkeypatch):
     source.unlink()
     monkeypatch.setattr("builtins.input", lambda _: "cancel")
     # publish's input is injected explicitly in unit tests; CLI resolves it at call time.
-    main(destination + ["--push"])
+    cli(["peer-eval", "push", *destination])  # no --apply: preview only
+    submission.edit.assert_not_called()
+    cli(["peer-eval", "push", *destination, "--apply"])  # "cancel" at prompt
     submission.edit.assert_not_called()
     monkeypatch.setattr("builtins.input", lambda _: "PUSH")
-    main(destination + ["--push"])
+    cli(["peer-eval", "push", *destination, "--apply"])
     submission.edit.assert_called_once()
 
 
@@ -565,7 +567,8 @@ def test_switch_to_prod_reuses_mappings_and_snapshot_with_separate_history(
     import yaml
 
     from lms_interface import canvas_interface
-    from lms_interface.peer_evaluation import main, publish_state_path
+    from lms_interface.cli import main as cli
+    from lms_interface.peer_evaluation import publish_state_path
 
     dev, dev_submission = fake_course()
     dev.get_students.return_value = [SimpleNamespace(**s) for s in ROSTER]
@@ -604,8 +607,8 @@ def test_switch_to_prod_reuses_mappings_and_snapshot_with_separate_history(
         "--work-dir",
         str(work),
     ]
-    main(
-        destination
+    cli(
+        ["peer-eval", "preview", *destination]
         + [
             "--class-name",
             "CST334",
@@ -623,7 +626,7 @@ def test_switch_to_prod_reuses_mappings_and_snapshot_with_separate_history(
     (work / "publish-state.json").write_text(json.dumps({"2": "done"}))
     source.unlink()
     monkeypatch.setattr("builtins.input", lambda _: "y")
-    main(destination + ["--prod", "--push"])
+    cli(["peer-eval", "push", *destination, "--prod", "--apply"])
     plan = json.loads((work / "plan.json").read_text())
     assert not plan["suggestions"]
     assert plan["start"] == old["start"] and plan["end"] == old["end"]

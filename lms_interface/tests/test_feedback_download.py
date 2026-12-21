@@ -2,7 +2,7 @@ import csv
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
-from lms_interface.helpers import download_all_feedback
+from lms_interface.downloads import download_all_feedback
 
 
 def test_feedback_exports_text_and_downloads_attachments(tmp_path, monkeypatch):
@@ -27,7 +27,7 @@ def test_feedback_exports_text_and_downloads_attachments(tmp_path, monkeypatch):
     response.__enter__.return_value = response
     response.headers = {"Content-Type": "text/csv"}
     response.iter_content.return_value = [b"score\n100\n"]
-    monkeypatch.setattr("lms_interface.helpers.requests.get", lambda *a, **k: response)
+    monkeypatch.setattr("lms_interface.downloads.requests.get", lambda *a, **k: response)
 
     manifest = download_all_feedback(course, 10, tmp_path)
     with manifest.open() as handle:
@@ -62,7 +62,7 @@ def test_feedback_rejects_html_lock_page(tmp_path, monkeypatch):
     response.headers = {"Content-Type": "text/html"}
     response.iter_content.return_value = [b"<!DOCTYPE html><html>Javascript required"]
     get = MagicMock(return_value=response)
-    monkeypatch.setattr("lms_interface.helpers.requests.get", get)
+    monkeypatch.setattr("lms_interface.downloads.requests.get", get)
     manifest = download_all_feedback(course, 10, tmp_path)
     with manifest.open() as handle:
         row = next(csv.DictReader(handle))
