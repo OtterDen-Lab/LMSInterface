@@ -10,7 +10,15 @@ import argparse
 import sys
 from typing import Sequence
 
-from lms_interface.cli import cleanup, course, download, peer_eval, peer_review, quiz
+from lms_interface.cli import (
+    cleanup,
+    course,
+    download,
+    peer_eval,
+    peer_rank,
+    peer_review,
+    quiz,
+)
 from lms_interface.cli._common import (
     CLIError,
     HelpFormatter,
@@ -43,7 +51,7 @@ def build_parser() -> argparse.ArgumentParser:
     groups = parser.add_subparsers(
         title="command groups", dest="group", metavar="<group>", required=True
     )
-    for module in (course, cleanup, download, quiz, peer_review, peer_eval):
+    for module in (course, cleanup, download, quiz, peer_review, peer_rank, peer_eval):
         module.register(groups)
     return parser
 

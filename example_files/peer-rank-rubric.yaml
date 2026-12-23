@@ -1,0 +1,47 @@
+# Ranking-based peer review (lms-interface-helper peer-rank).
+# Students rank their assigned papers best-to-worst on each criterion.
+# Graders (instructor/TA) rank the same way and also score their sample 0-100,
+# which sets the grade scale. Criterion weights can be edited in the generated
+# workspace YAML and `peer-rank finalize` rerun at any time.
+
+name: "PA5 Peer Review"
+instructions: >-
+  Read all of your assigned reports before answering. Rankings are relative:
+  the best of your reports is 1st even if all of them are strong, and the
+  weakest is last even if all of them are good. Rank honestly; you are graded
+  on how well your rankings match the final assessment, not on being generous.
+reviews_per_student: 3
+grader_sample_size: 5
+graders: [instructor, ta]
+points_possible: 10
+
+criteria:
+  - id: questions_asked
+    prompt: "Investigates questions that genuinely require the data and experiments to answer"
+  - id: engineering_decisions
+    prompt: "Explains why design choices (hyperparameters, preprocessing) were made, not just what they were"
+  - id: evidence
+    prompt: "Claims are backed by the plots/results shown, with controlled comparisons against a baseline"
+    weight: 2
+  - id: reproducibility
+    prompt: "Gives enough detail that you could reproduce the experiments"
+  - id: clarity
+    prompt: "Clear, concise writing and readable, purposeful plots"
+
+comments:
+  - id: summary
+    prompt: "In 1-2 sentences, summarize what this report investigated and found."
+    visible_to_author: false
+  - id: liked
+    prompt: "What was particularly well stated or made a convincing argument?"
+  - id: confused_fix
+    prompt: "Where did you get confused, and what would fix it?"
+
+# Optional overrides (defaults shown).
+scoring:
+  accuracy_tolerance_points: 10      # pairs closer than this never count against a reviewer
+  max_accuracy_penalty_percent: 40   # ordering every countable pair backwards = 60%
+  ranking_completion_weight_percent: 70
+  written_completion_weight_percent: 30
+  grader_weight: 0                   # grader rankings in the model; scores already pin the sample
+  reliability_iterations: 3          # down-weight reviewers who disagree with the consensus
