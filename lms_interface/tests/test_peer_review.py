@@ -577,7 +577,7 @@ rubric:
     assert config["course_id"] == 123
     assert config["canvas_push"]["paper_assignment_id"] == 789
     assert config["selection"]["selected_pdf_ids"]
-    assert config["selection"]["random_count"] == 2
+    assert config["selection"]["method"] == "stratified_random"
 
 
 def test_finalize_peer_review_workspace_writes_local_grades_participation_and_feedback(
@@ -653,19 +653,19 @@ paper-b,2,
 
     with paths["proposed_paper_grades"].open(encoding="utf-8-sig", newline="") as file:
         grades = {row["pdf_id"]: row for row in csv.DictReader(file)}
-    # The instructor-reviewed papers establish the lower (2 -> 2) and upper
-    # (3 -> 4) anchors for the bounded overall scale.
+    # Instructor-minus-peer gaps are +1 (paper-a) and 0 (paper-b); their median
+    # (+0.5) shifts every paper's overall peer mean.
     assert grades["paper-a"]["raw_peer_grade_percent"] == "80.00"
-    assert grades["paper-a"]["proposed_grade_percent"] == "100.00"
-    assert grades["paper-a"]["calibration_likert_adjustment"] == "1.00"
-    assert grades["paper-a"]["calibration_grade_adjustment_percent"] == "20.00"
-    assert grades["paper-b"]["proposed_grade_percent"] == "60.00"
+    assert grades["paper-a"]["calibration_likert_adjustment"] == "0.50"
+    assert grades["paper-a"]["proposed_grade_percent"] == "90.00"
+    assert grades["paper-a"]["calibration_grade_adjustment_percent"] == "10.00"
+    assert grades["paper-b"]["proposed_grade_percent"] == "70.00"
     assert grades["paper-a"]["status"] == "instructor_calibration"
     assert grades["paper-b"]["status"] == "instructor_calibration"
 
     with paths["calibration"].open(encoding="utf-8-sig", newline="") as file:
         calibration = list(csv.DictReader(file))
-    assert {row["role"] for row in calibration} == {"lower_anchor", "upper_anchor"}
+    assert {row["applied_offset"] for row in calibration} == {"0.50"}
 
     feedback = (paths["feedback"] / "paper-a.md").read_text()
     assert "Is it clear?" in feedback
@@ -709,7 +709,7 @@ paper-b,2,
     assert paper_submission.edit.call_count == 2
     assert participation_submission.edit.call_count == 2
     _, kwargs = paper_submission.edit.call_args_list[0]
-    assert kwargs["submission"]["posted_grade"] == "100%"
+    assert kwargs["submission"]["posted_grade"] == "90%"
     assert "Instructor note" in kwargs["comment"]["text_comment"]
 
     paper_submission.reset_mock()
@@ -717,4 +717,31 @@ paper-b,2,
     course.course.get_assignment.side_effect = [paper_assignment, participation_assignment]
     push_peer_review_workspace(course, work_dir, push=True, include_comments=False)
     _, repair_kwargs = paper_submission.edit.call_args_list[0]
-    assert repair_kwargs == {"submission": {"posted_grade": "100%"}}
+    assert repair_kwargs == {"submission": {"posted_grade": "90%"}}
+
+
+def test_select_instructor_review_pdfs_stratifies_after_trimming_outliers():
+    from lms_interface.peer_review import _select_instructor_review_pdfs
+
+    # 20 papers with peer means spread from 1.0 to ~3.85, two reviews each,
+    # plus one single-review paper that must never be picked.
+    rows = []
+    for index in range(20):
+        score = 1 + index * 0.15
+        for reviewer in range(2):
+            rows.append(
+                {"pdf_id": f"p{index:02d}", "submitter_id": str(index), "q": str(score)}
+            )
+    rows.append({"pdf_id": "thin", "submitter_id": "99", "q": "2.5"})
+
+    for seed in range(10):
+        selected = _select_instructor_review_pdfs(rows, ["q"], seed=seed)
+        ids = [pdf_id for pdf_id, _, _ in selected]
+        assert len(ids) == 5 and len(set(ids)) == 5
+        assert "thin" not in ids
+        # 10% trimming of 20 papers removes the two lowest and two highest.
+        assert not {"p00", "p01", "p18", "p19"} & set(ids)
+        # One paper per band of the 16 remaining (bands of 3, 3, 3, 3, 4).
+        bands = [int(pdf_id[1:]) for pdf_id in ids]
+        assert bands == sorted(bands)
+        assert [bucket for _, _, bucket in selected] == [f"band_{i}" for i in range(1, 6)]

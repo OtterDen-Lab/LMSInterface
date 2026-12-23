@@ -29,6 +29,12 @@ from lms_interface.quiz_reports import (
 
 log = logging.getLogger(__name__)
 
+# Instructor calibration sample: one random paper from each of this many
+# peer-score bands, after trimming outliers and thinly reviewed papers.
+INSTRUCTOR_SAMPLE_SIZE = 5
+INSTRUCTOR_SAMPLE_TRIM_FRACTION = 0.1
+INSTRUCTOR_SAMPLE_MINIMUM_REVIEWS = 2
+
 
 @dataclass(frozen=True)
 class ReviewDocument:
@@ -717,11 +723,24 @@ def _peer_score(value: str) -> float | None:
 
 
 def _select_instructor_review_pdfs(
-    rows: list[dict[str, str]], likert_question_ids: list[str], *, seed: int
+    rows: list[dict[str, str]],
+    likert_question_ids: list[str],
+    *,
+    seed: int,
+    sample_size: int = INSTRUCTOR_SAMPLE_SIZE,
+    trim_fraction: float = INSTRUCTOR_SAMPLE_TRIM_FRACTION,
+    minimum_reviews: int = INSTRUCTOR_SAMPLE_MINIMUM_REVIEWS,
 ) -> list[tuple[str, str, str]]:
-    """Choose low, middle, high, and two random papers for instructor review."""
+    """Choose a stratified random sample of papers for instructor review.
+
+    Extreme peer scores are mostly reviewer luck, so calibrating against them
+    measures noise. Instead: drop papers with too few reviews, trim the top
+    and bottom ``trim_fraction`` by peer mean, split the remainder into
+    ``sample_size`` equal bands, and pick one paper at random from each band.
+    Each filter is relaxed if applying it would leave fewer papers than
+    ``sample_size``.
+    """
     scores_by_pdf: dict[str, list[float]] = {}
-    review_counts: dict[str, int] = {}
     submitter_ids: dict[str, str] = {}
     for row in rows:
         pdf_id = row.get("pdf_id", "")
@@ -735,17 +754,11 @@ def _select_instructor_review_pdfs(
         if not scores:
             continue
         scores_by_pdf.setdefault(pdf_id, []).append(sum(scores) / len(scores))
-        review_counts[pdf_id] = review_counts.get(pdf_id, 0) + 1
         submitter_ids[pdf_id] = row.get("submitter_id", "")
 
     aggregated = sorted(
         (
-            (
-                sum(scores) / len(scores),
-                pdf_id,
-                submitter_ids.get(pdf_id, ""),
-                review_counts[pdf_id],
-            )
+            (sum(scores) / len(scores), pdf_id, len(scores))
             for pdf_id, scores in scores_by_pdf.items()
         ),
         key=lambda item: (item[0], item[1]),
@@ -756,30 +769,22 @@ def _select_instructor_review_pdfs(
             "an instructor-review workspace."
         )
 
-    selected: list[tuple[float, str, str, int, str]] = [
-        (*aggregated[0], "low"),
-        (*aggregated[-1], "high"),
-    ]
-    selected_pdf_ids = {aggregated[0][1], aggregated[-1][1]}
-    overall_median = aggregated[len(aggregated) // 2][0]
-    middle_candidates = [
-        candidate
-        for candidate in aggregated
-        if candidate[1] not in selected_pdf_ids and candidate[3] >= 2
-    ]
-    if not middle_candidates:
-        middle_candidates = [
-            candidate for candidate in aggregated if candidate[1] not in selected_pdf_ids
-        ]
-    middle = min(middle_candidates, key=lambda item: (abs(item[0] - overall_median), item[1]))
-    selected.append((*middle, "middle"))
-    selected_pdf_ids.add(middle[1])
+    candidates = [item for item in aggregated if item[2] >= minimum_reviews]
+    if len(candidates) < sample_size:
+        candidates = aggregated
+    trim_count = int(len(candidates) * trim_fraction)
+    if trim_count and len(candidates) - 2 * trim_count >= sample_size:
+        candidates = candidates[trim_count:-trim_count]
 
-    remaining = [candidate for candidate in aggregated if candidate[1] not in selected_pdf_ids]
-    random_count = min(2, len(remaining))
-    for candidate in random.Random(seed).sample(remaining, random_count):
-        selected.append((*candidate, "random"))
-    return [(pdf_id, submitter_id, bucket) for _, pdf_id, submitter_id, _, bucket in selected]
+    band_count = min(sample_size, len(candidates))
+    rng = random.Random(seed)
+    selected: list[tuple[str, str, str]] = []
+    for band in range(band_count):
+        lower = band * len(candidates) // band_count
+        upper = (band + 1) * len(candidates) // band_count
+        _, pdf_id, _ = rng.choice(candidates[lower:upper])
+        selected.append((pdf_id, submitter_ids.get(pdf_id, ""), f"band_{band + 1}"))
+    return selected
 
 
 def create_peer_review_workspace(
@@ -872,11 +877,10 @@ def create_peer_review_workspace(
         "source_assignment_id": source_assignment_id,
         "rubric_config_path": str(rubric_config_path.resolve()),
         "selection": {
-            "low_count": 1,
-            "middle_count": 1,
-            "high_count": 1,
-            "random_count": sum(bucket == "random" for _, _, bucket in selected),
-            "minimum_reviews_for_middle": 2,
+            "method": "stratified_random",
+            "sample_size": INSTRUCTOR_SAMPLE_SIZE,
+            "trim_fraction": INSTRUCTOR_SAMPLE_TRIM_FRACTION,
+            "minimum_reviews": INSTRUCTOR_SAMPLE_MINIMUM_REVIEWS,
             "selected_pdf_ids": [pdf_id for pdf_id, _, _ in selected],
             "shuffle_seed": seed,
         },
@@ -933,6 +937,14 @@ def _mean(values: list[float]) -> float | None:
     return sum(values) / len(values) if values else None
 
 
+def _median(values: list[float]) -> float:
+    ordered = sorted(values)
+    middle = len(ordered) // 2
+    if len(ordered) % 2:
+        return ordered[middle]
+    return (ordered[middle - 1] + ordered[middle]) / 2
+
+
 def _format_score(value: float | None) -> str:
     return "" if value is None else f"{value:.2f}"
 
@@ -941,9 +953,9 @@ def finalize_peer_review_workspace(work_dir: Path) -> dict[str, Path]:
     """Create local proposed grades, participation checks, and feedback drafts.
 
     This operation deliberately has no Canvas side effects. It uses the
-    instructor-scored sample to apply a bounded, per-criterion additive
-    calibration to peer aggregates, but leaves score posting for a later,
-    explicit workflow.
+    instructor-scored sample to shift every paper's overall peer Likert mean
+    by the median instructor-minus-peer gap, but leaves score posting for a
+    later, explicit workflow.
     """
     config_path = work_dir / "peer-review-workspace.yaml"
     if not config_path.is_file():
@@ -1022,42 +1034,31 @@ def finalize_peer_review_workspace(work_dir: Path) -> dict[str, Path]:
         )
         if peer_mean is not None and instructor_mean is not None:
             calibration_samples.append((pdf_id, peer_mean, instructor_mean))
-    if len(calibration_samples) < 2:
+    if not calibration_samples:
         raise PeerReviewSummaryError(
-            "Need at least two completed instructor reviews to calibrate peer scores."
+            "Need at least one completed instructor review to calibrate peer scores."
         )
-    lower_anchor = min(calibration_samples, key=lambda sample: sample[2])
-    upper_anchor = max(calibration_samples, key=lambda sample: sample[2])
-    if lower_anchor[1] >= upper_anchor[1]:
-        raise PeerReviewSummaryError(
-            "Instructor calibration anchors are not ordered by peer score; review "
-            "the lowest and highest instructor-scored samples before finalizing."
-        )
+    # Median-offset calibration: the typical gap between the instructor's and
+    # the peers' overall Likert means is applied to every paper. The median
+    # keeps a single unusual sample paper from moving everyone's grade, and a
+    # constant shift preserves the peers' ranking and spacing.
+    calibration_offset = _median(
+        [instructor_mean - peer_mean for _, peer_mean, instructor_mean in calibration_samples]
+    )
 
     def calibrate_peer_mean(peer_mean: float) -> float:
-        lower_pdf, lower_peer, lower_instructor = lower_anchor
-        upper_pdf, upper_peer, upper_instructor = upper_anchor
-        del lower_pdf, upper_pdf
-        proportion = (peer_mean - lower_peer) / (upper_peer - lower_peer)
-        mapped = lower_instructor + proportion * (upper_instructor - lower_instructor)
-        return max(lower_instructor, min(upper_instructor, mapped))
+        return max(1.0, min(4.0, peer_mean + calibration_offset))
 
     calibration_summary_rows = []
     for pdf_id, peer_mean, instructor_mean in calibration_samples:
         calibrated = calibrate_peer_mean(peer_mean)
-        role = (
-            "lower_anchor"
-            if pdf_id == lower_anchor[0]
-            else "upper_anchor"
-            if pdf_id == upper_anchor[0]
-            else "validation"
-        )
         calibration_summary_rows.append(
             {
                 "pdf_id": pdf_id,
-                "role": role,
                 "peer_likert_mean": _format_score(peer_mean),
                 "instructor_likert_mean": _format_score(instructor_mean),
+                "instructor_minus_peer": _format_score(instructor_mean - peer_mean),
+                "applied_offset": _format_score(calibration_offset),
                 "calibrated_likert_mean": _format_score(calibrated),
                 "instructor_minus_calibrated": _format_score(instructor_mean - calibrated),
             }
@@ -1253,9 +1254,10 @@ def finalize_peer_review_workspace(work_dir: Path) -> dict[str, Path]:
             calibration_summary_rows,
             [
                 "pdf_id",
-                "role",
                 "peer_likert_mean",
                 "instructor_likert_mean",
+                "instructor_minus_peer",
+                "applied_offset",
                 "calibrated_likert_mean",
                 "instructor_minus_calibrated",
             ],
